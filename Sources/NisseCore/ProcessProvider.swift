@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// Samples running macOS processes using libproc (`proc_listallpids` / `proc_pidinfo`)
-/// with accurate Mach-timebase delta CPU percentages and process control helpers.
+/// with accurate Mach-timebase delta CPU percentages, app-level grouping, and process control helpers.
 public final class ProcessProvider: @unchecked Sendable {
     private struct ProcessKey: Hashable {
         let pid: Int32
@@ -11,7 +11,20 @@ public final class ProcessProvider: @unchecked Sendable {
         let startTimeUsec: UInt64
     }
 
-    private static let maxBaselineAgeNs: UInt64 = 5_000_000_000
+    /// Raw per-PID sample used internally before grouping and aggregation.
+    struct RawProcessSample: Sendable {
+        let pid: Int32
+        let uid: uid_t
+        let name: String
+        let executablePath: String
+        let memoryBytes: UInt64
+        let cpuPercent: Double
+    }
+
+    /// Allow up to 15 seconds between samples so 4s periodic ticks and short hover pauses preserve CPU deltas.
+    private static let maxBaselineAgeNs: UInt64 = 15_000_000_000
+    /// Matches `PROC_PIDPATHINFO_MAXSIZE` (`4 * MAXPATHLEN`), which is not imported as a Swift constant.
+    private static let pidPathBufferSize: Int = Int(MAXPATHLEN) * 4
 
     private let lock = NSLock()
     private let timebaseNumer: UInt64
@@ -27,6 +40,32 @@ public final class ProcessProvider: @unchecked Sendable {
         self.timebaseNumer = UInt64(info.numer > 0 ? info.numer : 1)
         self.timebaseDenom = UInt64(info.denom > 0 ? info.denom : 1)
         self.currentUID = getuid()
+    }
+
+    /// Extracts the outermost `.app` bundle path from an executable path, or returns `nil` for non-app binaries.
+    public static func outermostAppBundlePath(from executablePath: String) -> String? {
+        guard !executablePath.isEmpty else { return nil }
+        let components = executablePath.split(separator: "/", omittingEmptySubsequences: false)
+        var built = ""
+        for (index, component) in components.enumerated() {
+            if index > 0 {
+                built.append("/")
+            }
+            built.append(contentsOf: component)
+            if component.count > 4 && component.lowercased().hasSuffix(".app") {
+                return built
+            }
+        }
+        return nil
+    }
+
+    /// Derives a clean display name from an `.app` bundle path by stripping the `.app` suffix.
+    public static func appDisplayName(forBundlePath bundlePath: String) -> String {
+        let lastComponent = (bundlePath as NSString).lastPathComponent
+        if lastComponent.count > 4 && lastComponent.lowercased().hasSuffix(".app") {
+            return String(lastComponent.dropLast(4))
+        }
+        return lastComponent
     }
 
     /// Clears the stored CPU time baseline so the next sample does not compute stale averages.
@@ -53,7 +92,8 @@ public final class ProcessProvider: @unchecked Sendable {
         return Array(pids.prefix(pidCount))
     }
 
-    /// Samples running processes, sorts by the specified criterion, and returns the top `limit` entries.
+    /// Samples running processes, groups helper processes under their outermost `.app` bundle,
+    /// sorts by the specified criterion, and returns the top `limit` entries.
     public func sampleTopProcesses(sortedBy sortField: ProcessSortField, limit: Int = 6) -> [ProcessEntry] {
         let pids = listAllPIDs()
         guard !pids.isEmpty else { return [] }
@@ -72,11 +112,12 @@ public final class ProcessProvider: @unchecked Sendable {
         var nextMap: [ProcessKey: UInt64] = [:]
         nextMap.reserveCapacity(pidCount)
 
-        var entries: [ProcessEntry] = []
-        entries.reserveCapacity(pidCount)
+        var rawSamples: [RawProcessSample] = []
+        rawSamples.reserveCapacity(pidCount)
 
         let bsdInfoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
         let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.stride)
+        var pathBuffer = [CChar](repeating: 0, count: Self.pidPathBufferSize)
 
         for index in 0..<pidCount {
             let pid = pids[index]
@@ -111,13 +152,25 @@ public final class ProcessProvider: @unchecked Sendable {
             let rawName = Self.extractProcessName(from: bsdInfo)
             guard !rawName.isEmpty else { continue }
 
-            entries.append(
-                ProcessEntry(
+            let pathLength = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+            let executablePath: String
+            if pathLength > 0 {
+                executablePath = pathBuffer.withUnsafeBufferPointer { buf in
+                    let bytes = UnsafeRawBufferPointer(buf).prefix(Int(pathLength))
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+            } else {
+                executablePath = ""
+            }
+
+            rawSamples.append(
+                RawProcessSample(
                     pid: pid,
+                    uid: bsdInfo.pbi_uid,
                     name: rawName,
+                    executablePath: executablePath,
                     memoryBytes: taskInfo.pti_resident_size,
-                    cpuPercent: cpuPercent.isFinite ? max(0.0, cpuPercent) : 0.0,
-                    isOwnUser: bsdInfo.pbi_uid == currentUID
+                    cpuPercent: cpuPercent.isFinite ? max(0.0, cpuPercent) : 0.0
                 )
             )
         }
@@ -127,23 +180,172 @@ public final class ProcessProvider: @unchecked Sendable {
         previousSampleTimeNs = nowNs
         lock.unlock()
 
-        let sorted = Self.sort(entries, by: sortField)
-        let top = Array(sorted.prefix(max(1, limit)))
+        return Self.aggregate(
+            rawSamples,
+            currentUID: currentUID,
+            sortedBy: sortField,
+            limit: limit,
+            localizedNameForPID: { pid in
+                NSRunningApplication(processIdentifier: pid)?.localizedName
+            }
+        )
+    }
 
-        // Refine display names with localized GUI app names only for the top few entries.
-        return top.map { entry in
-            if let localized = NSRunningApplication(processIdentifier: entry.pid)?.localizedName,
+    /// Groups raw process samples by outermost `.app` bundle or process name, aggregates CPU and memory,
+    /// sorts by the requested field, and resolves localized GUI app names for the top `limit` entries.
+    static func aggregate(
+        _ samples: [RawProcessSample],
+        currentUID: uid_t,
+        sortedBy sortField: ProcessSortField,
+        limit: Int,
+        localizedNameForPID: (Int32) -> String? = { _ in nil }
+    ) -> [ProcessEntry] {
+        struct GroupBucket {
+            let bundlePath: String?
+            let fallbackName: String
+            var members: [RawProcessSample]
+        }
+
+        var buckets: [String: GroupBucket] = [:]
+        buckets.reserveCapacity(samples.count)
+
+        for sample in samples {
+            if let bundlePath = outermostAppBundlePath(from: sample.executablePath) {
+                let key = "app:\(bundlePath)"
+                if buckets[key] != nil {
+                    buckets[key]?.members.append(sample)
+                } else {
+                    buckets[key] = GroupBucket(
+                        bundlePath: bundlePath,
+                        fallbackName: appDisplayName(forBundlePath: bundlePath),
+                        members: [sample]
+                    )
+                }
+            } else {
+                let key = "proc:\(sample.name)"
+                if buckets[key] != nil {
+                    buckets[key]?.members.append(sample)
+                } else {
+                    buckets[key] = GroupBucket(
+                        bundlePath: nil,
+                        fallbackName: sample.name,
+                        members: [sample]
+                    )
+                }
+            }
+        }
+
+        struct PendingEntry {
+            let entry: ProcessEntry
+            let mainAppPID: Int32?
+        }
+
+        var pending: [PendingEntry] = []
+        pending.reserveCapacity(buckets.count)
+
+        for bucket in buckets.values {
+            guard !bucket.members.isEmpty else { continue }
+
+            var totalMemory: UInt64 = 0
+            var totalCPU: Double = 0.0
+            for member in bucket.members {
+                let (sum, overflow) = totalMemory.addingReportingOverflow(member.memoryBytes)
+                totalMemory = overflow ? UInt64.max : sum
+                if member.cpuPercent.isFinite && member.cpuPercent > 0 {
+                    totalCPU += member.cpuPercent
+                }
+            }
+
+            let primary: RawProcessSample
+            let mainAppPID: Int32?
+            if let bundlePath = bucket.bundlePath {
+                let mainPrefix = bundlePath + "/Contents/MacOS/"
+                let mainCandidates = bucket.members.filter { $0.executablePath.hasPrefix(mainPrefix) }
+                if let mainProcess = mainCandidates.min(by: { $0.pid < $1.pid }) {
+                    primary = mainProcess
+                    mainAppPID = mainProcess.pid
+                } else {
+                    primary = bucket.members.max(by: { lhs, rhs in
+                        if lhs.memoryBytes != rhs.memoryBytes {
+                            return lhs.memoryBytes < rhs.memoryBytes
+                        }
+                        return lhs.pid > rhs.pid
+                    }) ?? bucket.members[0]
+                    mainAppPID = nil
+                }
+            } else {
+                primary = bucket.members.max(by: { lhs, rhs in
+                    if lhs.memoryBytes != rhs.memoryBytes {
+                        return lhs.memoryBytes < rhs.memoryBytes
+                    }
+                    return lhs.pid > rhs.pid
+                }) ?? bucket.members[0]
+                mainAppPID = nil
+            }
+
+            var memberPIDs: [Int32] = [primary.pid]
+            var seenPIDs: Set<Int32> = [primary.pid]
+            let otherMembers = bucket.members
+                .filter { $0.pid != primary.pid }
+                .sorted { lhs, rhs in
+                    if lhs.memoryBytes != rhs.memoryBytes {
+                        return lhs.memoryBytes > rhs.memoryBytes
+                    }
+                    return lhs.pid < rhs.pid
+                }
+            for member in otherMembers where seenPIDs.insert(member.pid).inserted {
+                memberPIDs.append(member.pid)
+            }
+
+            let entry = ProcessEntry(
+                pid: primary.pid,
+                name: bucket.fallbackName,
+                memoryBytes: totalMemory,
+                cpuPercent: totalCPU.isFinite ? max(0.0, totalCPU) : 0.0,
+                isOwnUser: primary.uid == currentUID,
+                processCount: memberPIDs.count,
+                memberPIDs: memberPIDs
+            )
+            pending.append(PendingEntry(entry: entry, mainAppPID: mainAppPID))
+        }
+
+        let sortedPending: [PendingEntry]
+        switch sortField {
+        case .cpu:
+            sortedPending = pending.sorted { lhs, rhs in
+                if lhs.entry.cpuPercent != rhs.entry.cpuPercent {
+                    return lhs.entry.cpuPercent > rhs.entry.cpuPercent
+                }
+                return lhs.entry.memoryBytes > rhs.entry.memoryBytes
+            }
+        case .memory:
+            sortedPending = pending.sorted { lhs, rhs in
+                if lhs.entry.memoryBytes != rhs.entry.memoryBytes {
+                    return lhs.entry.memoryBytes > rhs.entry.memoryBytes
+                }
+                return lhs.entry.cpuPercent > rhs.entry.cpuPercent
+            }
+        }
+
+        let top = sortedPending.prefix(max(1, limit))
+
+        // Refine display names with localized GUI app names only for the top few app entries.
+        return top.map { item in
+            if let mainPID = item.mainAppPID,
+               let localized = localizedNameForPID(mainPID),
                !localized.isEmpty
             {
                 return ProcessEntry(
-                    pid: entry.pid,
+                    pid: item.entry.pid,
                     name: localized,
-                    memoryBytes: entry.memoryBytes,
-                    cpuPercent: entry.cpuPercent,
-                    isOwnUser: entry.isOwnUser
+                    memoryBytes: item.entry.memoryBytes,
+                    cpuPercent: item.entry.cpuPercent,
+                    isOwnUser: item.entry.isOwnUser,
+                    processCount: item.entry.processCount,
+                    memberPIDs: item.entry.memberPIDs
                 )
             }
-            return entry
+            return item.entry
         }
     }
 
@@ -167,36 +369,73 @@ public final class ProcessProvider: @unchecked Sendable {
         }
     }
 
-    /// Terminates a process using `NSRunningApplication.terminate()` for non-force GUI apps,
+    /// Terminates a single process using `NSRunningApplication.terminate()` for non-force GUI apps,
     /// falling back to `SIGTERM` or `SIGKILL`.
     public func terminateProcess(pid: Int32, force: Bool) -> Result<Void, Error> {
-        guard pid > 0 else {
-            return .failure(MetricsStoreError.processNotFound(pid))
+        terminateProcessGroup(pids: [pid], primaryPID: pid, force: force)
+    }
+
+    /// Terminates a grouped application or set of processes.
+    /// Rejects termination if `primaryPID` or any member PID matches Nisse's own PID.
+    public func terminateProcessGroup(pids: [Int32], primaryPID: Int32, force: Bool) -> Result<Void, Error> {
+        guard primaryPID > 0 else {
+            return .failure(MetricsStoreError.processNotFound(primaryPID))
         }
-        guard pid != getpid() else {
+
+        let selfPID = getpid()
+        guard primaryPID != selfPID && !pids.contains(selfPID) else {
             return .failure(MetricsStoreError.cannotTerminateSelf)
         }
 
-        if !force, let app = NSRunningApplication(processIdentifier: pid) {
+        if !force, let app = NSRunningApplication(processIdentifier: primaryPID) {
             if app.terminate() {
                 return .success(())
             }
         }
 
-        let signal: Int32 = force ? SIGKILL : SIGTERM
-        if Darwin.kill(pid, signal) == 0 {
-            return .success(())
+        var uniquePIDs: [Int32] = [primaryPID]
+        var seen: Set<Int32> = [primaryPID]
+        for pid in pids where pid > 0 && seen.insert(pid).inserted {
+            uniquePIDs.append(pid)
         }
 
-        let err = errno
-        switch err {
-        case ESRCH:
-            return .failure(MetricsStoreError.processNotFound(pid))
-        case EPERM:
-            return .failure(MetricsStoreError.permissionDenied(pid))
-        default:
-            return .failure(MetricsStoreError.terminationFailed(pid, err))
+        let signal: Int32 = force ? SIGKILL : SIGTERM
+        var succeededCount = 0
+        var esrchCount = 0
+        var epermCount = 0
+        var firstOtherError: (pid: Int32, code: Int32)?
+
+        for pid in uniquePIDs {
+            if Darwin.kill(pid, signal) == 0 {
+                succeededCount += 1
+            } else {
+                let err = errno
+                switch err {
+                case ESRCH:
+                    esrchCount += 1
+                case EPERM:
+                    epermCount += 1
+                default:
+                    if firstOtherError == nil {
+                        firstOtherError = (pid, err)
+                    }
+                }
+            }
         }
+
+        if succeededCount > 0 {
+            return .success(())
+        }
+        if epermCount > 0 && firstOtherError == nil {
+            return .failure(MetricsStoreError.permissionDenied(primaryPID))
+        }
+        if esrchCount == uniquePIDs.count {
+            return .failure(MetricsStoreError.processNotFound(primaryPID))
+        }
+        if let other = firstOtherError {
+            return .failure(MetricsStoreError.terminationFailed(other.pid, other.code))
+        }
+        return .failure(MetricsStoreError.processNotFound(primaryPID))
     }
 
     /// Copies a process ID to the system pasteboard.

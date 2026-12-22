@@ -320,7 +320,7 @@ public struct FanMetrics: Sendable, Equatable {
     }
 }
 
-/// A single running process entry for the top processes table.
+/// A single running process or grouped application entry for the top processes table.
 public struct ProcessEntry: Sendable, Equatable, Identifiable {
     public var id: Int32 { pid }
     public let pid: Int32
@@ -328,19 +328,25 @@ public struct ProcessEntry: Sendable, Equatable, Identifiable {
     public let memoryBytes: UInt64
     public let cpuPercent: Double
     public let isOwnUser: Bool
+    public let processCount: Int
+    public let memberPIDs: [Int32]
 
     public init(
         pid: Int32,
         name: String,
         memoryBytes: UInt64,
         cpuPercent: Double,
-        isOwnUser: Bool
+        isOwnUser: Bool,
+        processCount: Int = 1,
+        memberPIDs: [Int32]? = nil
     ) {
         self.pid = pid
         self.name = name
         self.memoryBytes = memoryBytes
         self.cpuPercent = cpuPercent
         self.isOwnUser = isOwnUser
+        self.processCount = max(1, processCount)
+        self.memberPIDs = memberPIDs ?? [pid]
     }
 }
 

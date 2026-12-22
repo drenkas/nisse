@@ -43,6 +43,184 @@ final class NisseCoreTests: XCTestCase {
         )
         XCTAssertEqual(entry.id, 1234)
         XCTAssertEqual(entry.pid, 1234)
+        XCTAssertEqual(entry.processCount, 1)
+        XCTAssertEqual(entry.memberPIDs, [1234])
+    }
+
+    func testOutermostAppBundlePathAndDisplayName() {
+        XCTAssertEqual(
+            ProcessProvider.outermostAppBundlePath(
+                from: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/130/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"
+            ),
+            "/Applications/Google Chrome.app"
+        )
+        XCTAssertEqual(
+            ProcessProvider.outermostAppBundlePath(
+                from: "/System/Applications/Safari.app/Contents/MacOS/Safari"
+            ),
+            "/System/Applications/Safari.app"
+        )
+        XCTAssertEqual(
+            ProcessProvider.outermostAppBundlePath(from: "/Applications/Ghostty.app"),
+            "/Applications/Ghostty.app"
+        )
+        XCTAssertEqual(
+            ProcessProvider.outermostAppBundlePath(from: "/Applications/Ghostty.app/"),
+            "/Applications/Ghostty.app"
+        )
+
+        XCTAssertNil(ProcessProvider.outermostAppBundlePath(from: "WindowServer"))
+        XCTAssertNil(ProcessProvider.outermostAppBundlePath(from: "/usr/local/bin/codex"))
+        XCTAssertNil(ProcessProvider.outermostAppBundlePath(from: "/usr/bin/my.application"))
+        XCTAssertNil(ProcessProvider.outermostAppBundlePath(from: "/Applications/.app/Contents/MacOS/foo"))
+        XCTAssertNil(ProcessProvider.outermostAppBundlePath(from: ""))
+
+        XCTAssertEqual(
+            ProcessProvider.appDisplayName(forBundlePath: "/Applications/Google Chrome.app"),
+            "Google Chrome"
+        )
+        XCTAssertEqual(
+            ProcessProvider.appDisplayName(forBundlePath: "/System/Applications/Safari.app"),
+            "Safari"
+        )
+    }
+
+    func testProcessGroupingAggregation() {
+        let ownUID: uid_t = 501
+        let rootUID: uid_t = 0
+
+        let samples: [ProcessProvider.RawProcessSample] = [
+            // Chrome helpers + main app (intentionally unsorted; main app has lower memory than renderer).
+            .init(
+                pid: 2050,
+                uid: ownUID,
+                name: "Google Chrome Helper (Renderer)",
+                executablePath: "/Applications/Google Chrome.app/Contents/Frameworks/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
+                memoryBytes: 800_000_000,
+                cpuPercent: 18.5
+            ),
+            .init(
+                pid: 2001,
+                uid: ownUID,
+                name: "Google Chrome",
+                executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                memoryBytes: 300_000_000,
+                cpuPercent: 4.5
+            ),
+            .init(
+                pid: 2010,
+                uid: ownUID,
+                name: "Google Chrome",
+                executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                memoryBytes: 100_000_000,
+                cpuPercent: 1.0
+            ),
+            // App with only helper processes running (no Contents/MacOS/ main binary -> pick highest memory PID).
+            .init(
+                pid: 3100,
+                uid: ownUID,
+                name: "Electron Helper",
+                executablePath: "/Applications/Slack.app/Contents/Frameworks/Slack Helper.app/Contents/MacOS/Slack Helper",
+                memoryBytes: 250_000_000,
+                cpuPercent: 2.0
+            ),
+            .init(
+                pid: 3105,
+                uid: ownUID,
+                name: "Electron Helper (GPU)",
+                executablePath: "/Applications/Slack.app/Contents/Frameworks/Slack Helper (GPU).app/Contents/MacOS/Slack Helper (GPU)",
+                memoryBytes: 450_000_000,
+                cpuPercent: 3.0
+            ),
+            // Non-.app processes grouped by name.
+            .init(
+                pid: 400,
+                uid: rootUID,
+                name: "WindowServer",
+                executablePath: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer",
+                memoryBytes: 600_000_000,
+                cpuPercent: 9.0
+            ),
+            .init(
+                pid: 5001,
+                uid: ownUID,
+                name: "codex",
+                executablePath: "/usr/local/bin/codex",
+                memoryBytes: 120_000_000,
+                cpuPercent: 1.5
+            ),
+            .init(
+                pid: 5002,
+                uid: ownUID,
+                name: "codex",
+                executablePath: "/usr/local/bin/codex",
+                memoryBytes: 280_000_000,
+                cpuPercent: 2.5
+            )
+        ]
+
+        let byMemory = ProcessProvider.aggregate(
+            samples,
+            currentUID: ownUID,
+            sortedBy: .memory,
+            limit: 6,
+            localizedNameForPID: { pid in
+                pid == 2001 ? "Chrome Localized" : nil
+            }
+        )
+
+        XCTAssertEqual(byMemory.count, 4)
+
+        // 1. Chrome: 1.2 GB total, 24.0% CPU, lowest main app PID (2001) selected, localized name used.
+        let chrome = byMemory[0]
+        XCTAssertEqual(chrome.pid, 2001)
+        XCTAssertEqual(chrome.name, "Chrome Localized")
+        XCTAssertEqual(chrome.memoryBytes, 1_200_000_000)
+        XCTAssertEqual(chrome.cpuPercent, 24.0, accuracy: 0.001)
+        XCTAssertEqual(chrome.processCount, 3)
+        XCTAssertEqual(chrome.memberPIDs.first, 2001)
+        XCTAssertEqual(Set(chrome.memberPIDs), Set([2001, 2010, 2050]))
+        XCTAssertTrue(chrome.isOwnUser)
+
+        // 2. Slack: 700 MB total, 5.0% CPU, highest-memory helper PID (3105) selected.
+        let slack = byMemory[1]
+        XCTAssertEqual(slack.pid, 3105)
+        XCTAssertEqual(slack.name, "Slack")
+        XCTAssertEqual(slack.memoryBytes, 700_000_000)
+        XCTAssertEqual(slack.cpuPercent, 5.0, accuracy: 0.001)
+        XCTAssertEqual(slack.processCount, 2)
+        XCTAssertEqual(slack.memberPIDs, [3105, 3100])
+        XCTAssertTrue(slack.isOwnUser)
+
+        // 3. WindowServer: 600 MB, root UID -> isOwnUser == false.
+        let windowServer = byMemory[2]
+        XCTAssertEqual(windowServer.pid, 400)
+        XCTAssertEqual(windowServer.name, "WindowServer")
+        XCTAssertEqual(windowServer.processCount, 1)
+        XCTAssertEqual(windowServer.memberPIDs, [400])
+        XCTAssertFalse(windowServer.isOwnUser)
+
+        // 4. codex: 400 MB total, 4.0% CPU, primary PID is highest-memory member (5002).
+        let codex = byMemory[3]
+        XCTAssertEqual(codex.pid, 5002)
+        XCTAssertEqual(codex.name, "codex")
+        XCTAssertEqual(codex.memoryBytes, 400_000_000)
+        XCTAssertEqual(codex.cpuPercent, 4.0, accuracy: 0.001)
+        XCTAssertEqual(codex.processCount, 2)
+        XCTAssertEqual(codex.memberPIDs, [5002, 5001])
+
+        // Overflow-safe memory summation check.
+        let overflowSamples: [ProcessProvider.RawProcessSample] = [
+            .init(pid: 10, uid: ownUID, name: "big", executablePath: "/usr/bin/big", memoryBytes: UInt64.max - 10, cpuPercent: 1.0),
+            .init(pid: 11, uid: ownUID, name: "big", executablePath: "/usr/bin/big", memoryBytes: 100, cpuPercent: 1.0)
+        ]
+        let overflowAggregated = ProcessProvider.aggregate(
+            overflowSamples,
+            currentUID: ownUID,
+            sortedBy: .memory,
+            limit: 6
+        )
+        XCTAssertEqual(overflowAggregated.first?.memoryBytes, UInt64.max)
     }
 
     // MARK: - SMC Encoding & Decoding Tests
@@ -304,6 +482,29 @@ final class NisseCoreTests: XCTestCase {
         } else {
             XCTFail("Expected cannotTerminateSelf when attempting to force-terminate own PID")
         }
+
+        // Group termination must also reject when self PID appears in memberPIDs.
+        let groupSoft = provider.terminateProcessGroup(pids: [999_998, selfPID], primaryPID: 999_998, force: false)
+        if case .failure(let error) = groupSoft {
+            XCTAssertEqual(error as? MetricsStoreError, .cannotTerminateSelf)
+        } else {
+            XCTFail("Expected cannotTerminateSelf when self PID is in memberPIDs (soft)")
+        }
+
+        let groupForce = provider.terminateProcessGroup(pids: [999_998, selfPID], primaryPID: 999_998, force: true)
+        if case .failure(let error) = groupForce {
+            XCTAssertEqual(error as? MetricsStoreError, .cannotTerminateSelf)
+        } else {
+            XCTFail("Expected cannotTerminateSelf when self PID is in memberPIDs (force)")
+        }
+
+        // Invalid primaryPID (<= 0) must return processNotFound.
+        let invalidPrimary = provider.terminateProcessGroup(pids: [999_998], primaryPID: 0, force: false)
+        if case .failure(let error) = invalidPrimary {
+            XCTAssertEqual(error as? MetricsStoreError, .processNotFound(0))
+        } else {
+            XCTFail("Expected processNotFound for primaryPID <= 0")
+        }
     }
 
     // MARK: - Live Non-Root Smoke Tests
@@ -466,5 +667,71 @@ final class NisseCoreTests: XCTestCase {
             countAfterClose,
             "Popover polling must stop after setPopoverVisible(false)"
         )
+    }
+
+    @MainActor
+    func testMetricsStoreProcessesPauseAndThrottling() async throws {
+        let store = MetricsStore(processRefreshInterval: 4.0)
+        XCTAssertFalse(store.isProcessesPaused)
+        XCTAssertEqual(store.processRefreshInterval, 4.0)
+
+        store.setPopoverVisible(true)
+
+        // Wait for the immediate initial sample to publish.
+        for _ in 0..<25 {
+            if store.processSampleCountForTesting >= 1 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(store.processSampleCountForTesting, 1)
+
+        // Pause Top Processes updates (simulating mouse hover).
+        store.setProcessesPaused(true)
+        XCTAssertTrue(store.isProcessesPaused)
+
+        let frozenProcesses = store.popover.topProcesses
+        let popoverSamplesBefore = store.popoverSampleCountForTesting
+        let processSamplesBefore = store.processSampleCountForTesting
+
+        // Wait for at least one periodic 1.0s popover tick to fire while paused.
+        try await Task.sleep(nanoseconds: 1_350_000_000)
+
+        XCTAssertGreaterThan(
+            store.popoverSampleCountForTesting,
+            popoverSamplesBefore,
+            "Non-process popover metrics must continue updating every 1.0s while processes are paused"
+        )
+        XCTAssertEqual(
+            store.processSampleCountForTesting,
+            processSamplesBefore,
+            "Top Processes must not be re-sampled during periodic ticks while paused"
+        )
+        XCTAssertEqual(
+            store.popover.topProcesses,
+            frozenProcesses,
+            "popover.topProcesses must remain frozen while paused"
+        )
+
+        // Group termination via MetricsStore must also protect self when getpid() is a member.
+        let selfEntry = ProcessEntry(
+            pid: 999_997,
+            name: "NisseGroup",
+            memoryBytes: 1024,
+            cpuPercent: 0.5,
+            isOwnUser: true,
+            processCount: 2,
+            memberPIDs: [999_997, getpid()]
+        )
+        let selfTermResult = store.terminateProcess(selfEntry, force: false)
+        if case .failure(let error) = selfTermResult {
+            XCTAssertEqual(error as? MetricsStoreError, .cannotTerminateSelf)
+        } else {
+            XCTFail("Expected cannotTerminateSelf for ProcessEntry containing own PID")
+        }
+
+        store.setProcessesPaused(false)
+        XCTAssertFalse(store.isProcessesPaused)
+        store.setPopoverVisible(false)
     }
 }

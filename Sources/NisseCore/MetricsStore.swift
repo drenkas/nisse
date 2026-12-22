@@ -76,9 +76,10 @@ private final class TelemetryCoordinator: @unchecked Sendable {
 
     func samplePopover(
         processSort: ProcessSortField,
+        includeProcesses: Bool,
         isApplyingFanMode: Bool,
         fanLastError: String?
-    ) -> (popover: PopoverSnapshot, menuBar: MenuBarSnapshot) {
+    ) -> (popover: PopoverSnapshot, menuBar: MenuBarSnapshot, sampledProcesses: Bool) {
         // Query SMC first and only fall back to IOHID when either CPU or GPU temperature is missing.
         let smcCPUTemp = smcClient.readCPUTemperature()
         let smcGPUTemp = smcClient.readGPUTemperature()
@@ -92,7 +93,9 @@ private final class TelemetryCoordinator: @unchecked Sendable {
         let disk = diskProvider.sample()
         let network = networkProvider.sample()
         let fan = fanProvider.sample(isApplyingMode: isApplyingFanMode, lastError: fanLastError)
-        let processes = processProvider.sampleTopProcesses(sortedBy: processSort, limit: 6)
+        let processes = includeProcesses
+            ? processProvider.sampleTopProcesses(sortedBy: processSort, limit: 6)
+            : []
         let systemInfo = systemInfoProvider.sample(gpuCoreCount: gpu.coreCount)
 
         let popover = PopoverSnapshot(
@@ -110,7 +113,7 @@ private final class TelemetryCoordinator: @unchecked Sendable {
             cpuTempCelsius: cpu.temperatureCelsius,
             memoryUsagePercent: memory.usagePercent
         )
-        return (popover, menuBar)
+        return (popover, menuBar, includeProcesses)
     }
 
     func startMenuBarTimer(interval: TimeInterval = 2.0, handler: @escaping @Sendable () -> Void) {
@@ -175,6 +178,10 @@ public final class MetricsStore: ObservableObject {
         }
     }
     @Published public var lastActionMessage: String?
+    @Published public private(set) var isProcessesPaused: Bool = false
+
+    /// Minimum interval between periodic Top Processes refreshes while the popover is open.
+    public let processRefreshInterval: TimeInterval
 
     private let coordinator = TelemetryCoordinator()
     private var isMenuBarPolling: Bool = false
@@ -183,14 +190,18 @@ public final class MetricsStore: ObservableObject {
     private var applyingFanMode: FanMode?
     private var fanLastError: String?
     private var fanModeTask: Task<Void, Never>?
+    private var lastProcessSampleUptime: TimeInterval?
     private(set) var popoverSampleCountForTesting: Int = 0
+    private(set) var processSampleCountForTesting: Int = 0
 
     public init(
         menuBar: MenuBarSnapshot = .placeholder,
-        popover: PopoverSnapshot = .placeholder
+        popover: PopoverSnapshot = .placeholder,
+        processRefreshInterval: TimeInterval = 4.0
     ) {
         self.menuBar = menuBar
         self.popover = popover
+        self.processRefreshInterval = processRefreshInterval
     }
 
     deinit {
@@ -228,7 +239,7 @@ public final class MetricsStore: ObservableObject {
                     guard let self else { return }
                     Task { @MainActor [weak self] in
                         guard let self, self.isPopoverVisible else { return }
-                        self.samplePopoverAsync()
+                        self.samplePopoverAsync(forceProcessRefresh: false)
                     }
                 }
             }
@@ -236,6 +247,8 @@ public final class MetricsStore: ObservableObject {
         } else {
             coordinator.stopPopoverTimer()
             coordinator.processProvider.resetBaseline()
+            lastProcessSampleUptime = nil
+            isProcessesPaused = false
             fanLastError = nil
             if popover.fan.lastError != nil {
                 updateFanMetrics { current in
@@ -259,10 +272,15 @@ public final class MetricsStore: ObservableObject {
     /// Triggers an immediate telemetry refresh appropriate for the current visibility state.
     public func refreshNow() {
         if isPopoverVisible {
-            samplePopoverAsync()
+            samplePopoverAsync(forceProcessRefresh: true)
         } else {
             sampleMenuBarAsync()
         }
+    }
+
+    /// Pauses or resumes periodic Top Processes refreshes (e.g., while hovering over the list).
+    public func setProcessesPaused(_ paused: Bool) {
+        isProcessesPaused = paused
     }
 
     /// Applies a fan control preset via the privileged fan helper.
@@ -337,7 +355,32 @@ public final class MetricsStore: ObservableObject {
         case .success:
             lastActionMessage = "\(action) signal sent to PID \(pid)"
             if isPopoverVisible {
-                samplePopoverAsync()
+                samplePopoverAsync(forceProcessRefresh: true)
+            }
+        case .failure(let error):
+            lastActionMessage = error.localizedDescription
+        }
+        return result
+    }
+
+    /// Sends a termination signal to a single or grouped process entry.
+    public func terminateProcess(_ entry: ProcessEntry, force: Bool) -> Result<Void, Error> {
+        let result = coordinator.processProvider.terminateProcessGroup(
+            pids: entry.memberPIDs,
+            primaryPID: entry.pid,
+            force: force
+        )
+        let action = force ? "Force quit" : "Quit"
+
+        switch result {
+        case .success:
+            if entry.processCount > 1 {
+                lastActionMessage = "\(action) signal sent to \(entry.name) (\(entry.processCount) processes)"
+            } else {
+                lastActionMessage = "\(action) signal sent to \(entry.name) (PID \(entry.pid))"
+            }
+            if isPopoverVisible {
+                samplePopoverAsync(forceProcessRefresh: true)
             }
         case .failure(let error):
             lastActionMessage = error.localizedDescription
@@ -364,21 +407,41 @@ public final class MetricsStore: ObservableObject {
         }
     }
 
-    private func samplePopoverAsync() {
+    private func samplePopoverAsync(forceProcessRefresh: Bool = false) {
         let coordinator = self.coordinator
         let sortField = self.processSort
         let applying = self.isApplyingFanMode
         let errorMsg = self.fanLastError
 
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let shouldSampleProcesses: Bool
+        if forceProcessRefresh {
+            shouldSampleProcesses = true
+        } else if isProcessesPaused {
+            shouldSampleProcesses = false
+        } else if let lastUptime = lastProcessSampleUptime {
+            shouldSampleProcesses = (nowUptime - lastUptime) >= processRefreshInterval
+        } else {
+            shouldSampleProcesses = true
+        }
+
+        if shouldSampleProcesses {
+            lastProcessSampleUptime = nowUptime
+        }
+
         coordinator.queue.async { [weak self] in
             let result = coordinator.samplePopover(
                 processSort: sortField,
+                includeProcesses: shouldSampleProcesses,
                 isApplyingFanMode: applying,
                 fanLastError: errorMsg
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.popoverSampleCountForTesting += 1
+                if result.sampledProcesses {
+                    self.processSampleCountForTesting += 1
+                }
 
                 let resolvedFan: FanMetrics
                 if self.isApplyingFanMode, let targetMode = self.applyingFanMode {
@@ -413,7 +476,10 @@ public final class MetricsStore: ObservableObject {
                 }
 
                 let resolvedProcesses: [ProcessEntry]
-                if sortField == self.processSort {
+                if !result.sampledProcesses || (!forceProcessRefresh && self.isProcessesPaused) {
+                    // Keep the existing Top Processes list frozen while throttled or paused on hover.
+                    resolvedProcesses = self.popover.topProcesses
+                } else if sortField == self.processSort {
                     resolvedProcesses = result.popover.topProcesses
                 } else {
                     // Avoid overwriting a newer sort selection with an out-of-order async sample.
@@ -438,11 +504,13 @@ public final class MetricsStore: ObservableObject {
     private func sampleProcessesOnlyAsync() {
         let coordinator = self.coordinator
         let sortField = self.processSort
+        lastProcessSampleUptime = ProcessInfo.processInfo.systemUptime
 
         coordinator.queue.async { [weak self] in
             let processes = coordinator.processProvider.sampleTopProcesses(sortedBy: sortField, limit: 6)
             Task { @MainActor [weak self] in
                 guard let self, sortField == self.processSort else { return }
+                self.processSampleCountForTesting += 1
                 self.popover = PopoverSnapshot(
                     systemInfo: self.popover.systemInfo,
                     cpu: self.popover.cpu,
