@@ -2,6 +2,8 @@ import XCTest
 @testable import NisseCore
 
 final class NisseCoreTests: XCTestCase {
+    // MARK: - Model Contract Tests
+
     func testSnapshotsPlaceholderAndPreview() {
         XCTAssertEqual(MenuBarSnapshot.placeholder.cpuUsagePercent, 0)
         XCTAssertNil(MenuBarSnapshot.placeholder.cpuTempCelsius)
@@ -43,8 +45,224 @@ final class NisseCoreTests: XCTestCase {
         XCTAssertEqual(entry.pid, 1234)
     }
 
+    // MARK: - SMC Encoding & Decoding Tests
+
+    func testSMCKeyDataStructSizeMatchesKernelABI() {
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.size, 80)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.stride, 80)
+    }
+
+    func testSMCFourCCEncodingAndDecoding() {
+        let keys = ["Tp09", "flt ", "sp78", "fpe2", "ui8 ", "F0Ac", "FNum"]
+        for key in keys {
+            let encoded = SMCClient.encodeFourCC(key)
+            XCTAssertEqual(SMCClient.decodeFourCC(encoded), key)
+        }
+        // Verify big-endian packing for "FNum" (0x46, 0x4E, 0x75, 0x6D).
+        XCTAssertEqual(SMCClient.encodeFourCC("FNum"), 0x464E756D)
+    }
+
+    func testSMCDataTypeDecodingAndEncoding() throws {
+        // Little-endian IEEE 754 float (`flt `) used by Apple Silicon SMC.
+        let fltBytes = try XCTUnwrap(SMCClient.encodeValue(54.25, dataType: "flt ", dataSize: 4))
+        XCTAssertEqual(fltBytes.count, 4)
+        let decodedFlt = try XCTUnwrap(SMCClient.decodeValue(bytes: fltBytes, dataSize: 4, dataType: "flt "))
+        XCTAssertEqual(decodedFlt, 54.25, accuracy: 0.001)
+
+        // Signed 7.8 fixed-point (`sp78`) positive and negative.
+        let sp78Pos = try XCTUnwrap(SMCClient.encodeValue(63.5, dataType: "sp78", dataSize: 2))
+        XCTAssertEqual(sp78Pos, [0x3F, 0x80])
+        XCTAssertEqual(try XCTUnwrap(SMCClient.decodeValue(bytes: sp78Pos, dataSize: 2, dataType: "sp78")), 63.5, accuracy: 0.01)
+
+        let sp78Neg = try XCTUnwrap(SMCClient.encodeValue(-12.25, dataType: "sp78", dataSize: 2))
+        XCTAssertEqual(try XCTUnwrap(SMCClient.decodeValue(bytes: sp78Neg, dataSize: 2, dataType: "sp78")), -12.25, accuracy: 0.01)
+
+        // Unsigned 14.2 fixed-point (`fpe2`) used for fan RPM on Intel SMC.
+        let fpe2Bytes = try XCTUnwrap(SMCClient.encodeValue(2400.25, dataType: "fpe2", dataSize: 2))
+        XCTAssertEqual(try XCTUnwrap(SMCClient.decodeValue(bytes: fpe2Bytes, dataSize: 2, dataType: "fpe2")), 2400.25, accuracy: 0.01)
+
+        // Unsigned integer types (`ui8 `, `ui16`, `ui32`).
+        XCTAssertEqual(SMCClient.decodeValue(bytes: [0x02], dataSize: 1, dataType: "ui8 "), 2.0)
+        XCTAssertEqual(SMCClient.encodeValue(1.0, dataType: "ui8 ", dataSize: 1), [0x01])
+
+        XCTAssertEqual(SMCClient.decodeValue(bytes: [0x16, 0xA8], dataSize: 2, dataType: "ui16"), 5800.0)
+        XCTAssertEqual(SMCClient.decodeValue(bytes: [0x00, 0x01, 0x86, 0xA0], dataSize: 4, dataType: "ui32"), 100_000.0)
+    }
+
+    // MARK: - RingBuffer & Helper Unit Tests
+
+    func testRingBufferCapacityAndFIFOEviction() {
+        var buffer = RingBuffer<Int>(capacity: 3)
+        XCTAssertTrue(buffer.isEmpty)
+
+        buffer.append(1)
+        buffer.append(2)
+        buffer.append(3)
+        XCTAssertEqual(buffer.elements, [1, 2, 3])
+        XCTAssertEqual(buffer.count, 3)
+
+        buffer.append(4)
+        buffer.append(5)
+        XCTAssertEqual(buffer.elements, [3, 4, 5])
+        XCTAssertEqual(buffer.count, 3)
+
+        buffer.removeAll()
+        XCTAssertTrue(buffer.isEmpty)
+    }
+
+    func testUptimeFormatting() {
+        XCTAssertEqual(SystemInfoProvider.formatUptime(seconds: 0), "up 0 mins")
+        XCTAssertEqual(SystemInfoProvider.formatUptime(seconds: 60), "up 1 min")
+        XCTAssertEqual(SystemInfoProvider.formatUptime(seconds: 4 * 3600 + 12 * 60), "up 4 hrs, 12 mins")
+        XCTAssertEqual(SystemInfoProvider.formatUptime(seconds: 1 * 3600 + 1 * 60), "up 1 hr, 1 min")
+        XCTAssertEqual(SystemInfoProvider.formatUptime(seconds: 1 * 86400 + 21 * 3600), "up 1 day, 21 hrs")
+        XCTAssertEqual(SystemInfoProvider.formatUptime(seconds: 3 * 86400 + 1 * 3600), "up 3 days, 1 hr")
+    }
+
+    func testHIDSensorClassification() {
+        XCTAssertEqual(HIDTempReader.classifySensor("PMU tdie1"), .cpu)
+        XCTAssertEqual(HIDTempReader.classifySensor("pACC MTR Temp Sensor0"), .cpu)
+        XCTAssertEqual(HIDTempReader.classifySensor("eACC MTR Temp Sensor1"), .cpu)
+        XCTAssertEqual(HIDTempReader.classifySensor("SOC MTR Temp Sensor0"), .cpu)
+
+        XCTAssertEqual(HIDTempReader.classifySensor("GPU MTR Temp Sensor1"), .gpu)
+        XCTAssertEqual(HIDTempReader.classifySensor("PMU2 tdie3"), .gpu)
+        XCTAssertEqual(HIDTempReader.classifySensor("gACC MTR Temp"), .gpu)
+
+        XCTAssertEqual(HIDTempReader.classifySensor("NAND CH0 temp"), .other)
+    }
+
+    func testFanHelperEscaping() {
+        XCTAssertEqual(
+            FanProvider.shellSingleQuoteEscape("/Applications/Nisse's App.app/Contents/Helpers/nisse-fan-helper"),
+            "'/Applications/Nisse'\\''s App.app/Contents/Helpers/nisse-fan-helper'"
+        )
+        XCTAssertEqual(
+            FanProvider.appleScriptStringEscape("echo \"hi\" \\ test"),
+            "echo \\\"hi\\\" \\\\ test"
+        )
+    }
+
+    // MARK: - Live Non-Root Smoke Tests
+
+    func testLiveTelemetryProvidersSmoke() {
+        let smc = SMCClient()
+        let hid = HIDTempReader()
+
+        let cpuProvider = CPUProvider(smcClient: smc, hidTempReader: hid)
+        let gpuProvider = GPUProvider(smcClient: smc, hidTempReader: hid)
+        let memoryProvider = MemoryProvider()
+        let diskProvider = DiskProvider()
+        let networkProvider = NetworkProvider()
+        let fanProvider = FanProvider(smcClient: smc)
+        let systemInfoProvider = SystemInfoProvider()
+        let processProvider = ProcessProvider()
+
+        // Prime delta-based providers.
+        _ = cpuProvider.sampleMenuBar()
+        _ = diskProvider.sample()
+        _ = networkProvider.sample()
+        _ = processProvider.sampleTopProcesses(sortedBy: .cpu, limit: 6)
+
+        Thread.sleep(forTimeInterval: 0.15)
+
+        let cpu = cpuProvider.sample()
+        let gpu = gpuProvider.sample()
+        let memory = memoryProvider.sample()
+        let disk = diskProvider.sample()
+        let network = networkProvider.sample()
+        let fan = fanProvider.sample()
+        let sysInfo = systemInfoProvider.sample(gpuCoreCount: gpu.coreCount)
+        let topByCPU = processProvider.sampleTopProcesses(sortedBy: .cpu, limit: 6)
+        let topByMemory = processProvider.sampleTopProcesses(sortedBy: .memory, limit: 6)
+
+        // CPU assertions
+        XCTAssertGreaterThan(cpu.coreCount, 0)
+        XCTAssertEqual(cpu.perCoreUsage.count, cpu.coreCount)
+        XCTAssertGreaterThanOrEqual(cpu.totalUsagePercent, 0.0)
+        XCTAssertLessThanOrEqual(cpu.totalUsagePercent, 100.0)
+        if let cpuTemp = cpu.temperatureCelsius {
+            XCTAssertGreaterThanOrEqual(cpuTemp, 15.0)
+            XCTAssertLessThanOrEqual(cpuTemp, 125.0)
+        }
+
+        // GPU assertions
+        XCTAssertGreaterThanOrEqual(gpu.utilizationPercent, 0.0)
+        XCTAssertLessThanOrEqual(gpu.utilizationPercent, 100.0)
+        XCTAssertEqual(gpu.history.count, 1)
+
+        // Memory assertions
+        XCTAssertGreaterThan(memory.totalBytes, 0)
+        XCTAssertGreaterThan(memory.usedBytes, 0)
+        XCTAssertLessThanOrEqual(memory.usedBytes, memory.totalBytes)
+        XCTAssertGreaterThan(memory.usagePercent, 0.0)
+        XCTAssertLessThanOrEqual(memory.usagePercent, 100.0)
+
+        // Disk assertions
+        XCTAssertGreaterThan(disk.totalBytes, 0)
+        XCTAssertLessThanOrEqual(disk.freeBytes, disk.totalBytes)
+        XCTAssertGreaterThanOrEqual(disk.usedPercent, 0.0)
+        XCTAssertLessThanOrEqual(disk.usedPercent, 100.0)
+        XCTAssertGreaterThanOrEqual(disk.readBytesPerSec, 0.0)
+        XCTAssertGreaterThanOrEqual(disk.writeBytesPerSec, 0.0)
+
+        // Network assertions
+        XCTAssertFalse(network.interfaceName.isEmpty)
+        XCTAssertFalse(network.displayName.isEmpty)
+        XCTAssertGreaterThanOrEqual(network.downloadBytesPerSec, 0.0)
+        XCTAssertGreaterThanOrEqual(network.uploadBytesPerSec, 0.0)
+        XCTAssertEqual(network.downloadHistory.count, 2)
+        XCTAssertEqual(network.uploadHistory.count, 2)
+
+        // Fan assertions
+        XCTAssertGreaterThanOrEqual(fan.fanCount, 0)
+        XCTAssertGreaterThanOrEqual(fan.currentRPM, 0)
+
+        // SystemInfo assertions
+        XCTAssertFalse(sysInfo.chipName.isEmpty)
+        XCTAssertGreaterThan(sysInfo.totalMemoryGB, 0)
+        XCTAssertTrue(sysInfo.osVersion.hasPrefix("macOS "))
+        XCTAssertTrue(sysInfo.uptimeFormatted.hasPrefix("up "))
+        XCTAssertGreaterThan(sysInfo.cpuCoreCount, 0)
+
+        // Process assertions
+        XCTAssertFalse(topByCPU.isEmpty)
+        XCTAssertLessThanOrEqual(topByCPU.count, 6)
+        XCTAssertFalse(topByMemory.isEmpty)
+        XCTAssertLessThanOrEqual(topByMemory.count, 6)
+        if topByMemory.count >= 2 {
+            XCTAssertGreaterThanOrEqual(topByMemory[0].memoryBytes, topByMemory[1].memoryBytes)
+        }
+
+        // Verify non-existent PID returns processNotFound error.
+        let termResult = processProvider.terminateProcess(pid: 999_999, force: false)
+        if case .failure(let error) = termResult {
+            XCTAssertEqual(error as? MetricsStoreError, .processNotFound(999_999))
+        } else {
+            XCTFail("Expected processNotFound for bogus PID 999999")
+        }
+
+        // Emit live readings to test log for diagnostics.
+        let cpuTempStr = cpu.temperatureCelsius.map { String(format: "%.1f°C", $0) } ?? "nil"
+        let gpuTempStr = gpu.temperatureCelsius.map { String(format: "%.1f°C", $0) } ?? "nil"
+        let gpuPowerStr = gpu.powerWatts.map { String(format: "%.2fW", $0) } ?? "nil"
+        print(
+            """
+            [NisseCore Live Smoke]
+              System: \(sysInfo.chipName) | \(sysInfo.totalMemoryGB)GB | \(sysInfo.osVersion) | \(sysInfo.uptimeFormatted) | CPU \(sysInfo.cpuCoreCount)c | GPU \(sysInfo.gpuCoreCount.map(String.init) ?? "n/a")c
+              CPU: \(String(format: "%.1f%%", cpu.totalUsagePercent)) | Temp: \(cpuTempStr)
+              GPU: \(String(format: "%.1f%%", gpu.utilizationPercent)) | Temp: \(gpuTempStr) | Power: \(gpuPowerStr)
+              Memory: \(String(format: "%.1f%%", memory.usagePercent)) (\(memory.usedBytes / 1_073_741_824)GB / \(memory.totalBytes / 1_073_741_824)GB) | Pressure: \(memory.pressure.displayLabel)
+              Disk: \(String(format: "%.1f%%", disk.usedPercent)) used | Free: \(disk.freeBytes / 1_000_000_000)GB / \(disk.totalBytes / 1_000_000_000)GB
+              Network: \(network.interfaceName) (\(network.displayName))
+              Fan: available=\(fan.isAvailable) count=\(fan.fanCount) rpm=\(fan.currentRPM) (\(fan.minRPM)-\(fan.maxRPM)) mode=\(fan.mode.rawValue)
+              Top Process (Mem): \(topByMemory.first?.name ?? "none") (PID \(topByMemory.first?.pid ?? 0))
+            """
+        )
+    }
+
     @MainActor
-    func testMetricsStoreStubContract() {
+    func testMetricsStoreLivePollingLifecycle() async throws {
         let store = MetricsStore()
         XCTAssertEqual(store.menuBar, .placeholder)
         XCTAssertEqual(store.popover, .placeholder)
@@ -52,17 +270,28 @@ final class NisseCoreTests: XCTestCase {
 
         store.startMenuBarPolling()
         store.setPopoverVisible(true)
-        store.refreshNow()
+
+        // Wait briefly for the immediate background popover sample to publish to @MainActor.
+        for _ in 0..<25 {
+            if store.popover.systemInfo.totalMemoryGB > 0 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        XCTAssertGreaterThan(store.popover.systemInfo.totalMemoryGB, 0)
+        XCTAssertGreaterThan(store.popover.cpu.coreCount, 0)
+        XCTAssertGreaterThan(store.menuBar.memoryUsagePercent, 0)
+
+        store.processSort = .memory
+        XCTAssertEqual(store.processSort, .memory)
+
+        let result = store.terminateProcess(pid: 999_999, force: false)
+        if case .success = result {
+            XCTFail("Expected terminateProcess for non-existent PID to fail")
+        }
+
         store.setPopoverVisible(false)
         store.stopMenuBarPolling()
-
-        store.setFanMode(.cool)
-        XCTAssertEqual(store.popover.fan.mode, .cool)
-        XCTAssertEqual(store.lastActionMessage, "Fan mode set to Cool")
-
-        let result = store.terminateProcess(pid: 9999, force: false)
-        if case .success = result {
-            XCTFail("Expected stub terminateProcess to return failure")
-        }
     }
 }
