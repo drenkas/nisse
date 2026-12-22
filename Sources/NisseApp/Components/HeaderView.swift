@@ -42,6 +42,8 @@ struct HeaderView: View {
     }
 
     private var uptime: String {
-        info.uptimeFormatted.hasPrefix("up ") ? info.uptimeFormatted : "up \(info.uptimeFormatted)"
+        let value = info.uptimeFormatted
+        if value.isEmpty || value == "—" { return "—" }
+        return value.hasPrefix("up") ? value : "up \(value)"
     }
 }
