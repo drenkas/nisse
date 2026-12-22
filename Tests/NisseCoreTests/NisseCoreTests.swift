@@ -50,6 +50,26 @@ final class NisseCoreTests: XCTestCase {
     func testSMCKeyDataStructSizeMatchesKernelABI() {
         XCTAssertEqual(MemoryLayout<SMCKeyData>.size, 80)
         XCTAssertEqual(MemoryLayout<SMCKeyData>.stride, 80)
+
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.key), 0)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.vers), 4)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.pLimitData), 12)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.keyInfo), 28)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.result), 40)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.status), 41)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.data8), 42)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.data32), 44)
+        XCTAssertEqual(MemoryLayout<SMCKeyData>.offset(of: \.bytes), 48)
+    }
+
+    func testSMCClampedIntHandlesMalformedFloats() {
+        XCTAssertEqual(SMCClient.clampedInt(nil, min: 0, max: 100), 0)
+        XCTAssertEqual(SMCClient.clampedInt(.nan, min: 0, max: 100), 0)
+        XCTAssertEqual(SMCClient.clampedInt(.infinity, min: 0, max: 100), 0)
+        XCTAssertEqual(SMCClient.clampedInt(-.infinity, min: 0, max: 100), 0)
+        XCTAssertEqual(SMCClient.clampedInt(1e30, min: 0, max: 100_000), 100_000)
+        XCTAssertEqual(SMCClient.clampedInt(-500.0, min: 0, max: 100_000), 0)
+        XCTAssertEqual(SMCClient.clampedInt(2499.6, min: 0, max: 100_000), 2500)
     }
 
     func testSMCFourCCEncodingAndDecoding() {
@@ -132,15 +152,54 @@ final class NisseCoreTests: XCTestCase {
         XCTAssertEqual(HIDTempReader.classifySensor("NAND CH0 temp"), .other)
     }
 
-    func testFanHelperEscaping() {
-        XCTAssertEqual(
-            FanProvider.shellSingleQuoteEscape("/Applications/Nisse's App.app/Contents/Helpers/nisse-fan-helper"),
-            "'/Applications/Nisse'\\''s App.app/Contents/Helpers/nisse-fan-helper'"
-        )
-        XCTAssertEqual(
-            FanProvider.appleScriptStringEscape("echo \"hi\" \\ test"),
-            "echo \\\"hi\\\" \\\\ test"
-        )
+    func testFanHelperAppleScriptArguments() {
+        let helperPath = "/Applications/Nisse's \"App\"\n/Contents/Helpers/nisse-fan-helper"
+        let args = FanProvider.appleScriptArguments(helperPath: helperPath, mode: .cool)
+        XCTAssertEqual(args.count, 5)
+        XCTAssertEqual(args[0], "-e")
+        XCTAssertTrue(args[1].contains("on run argv"))
+        XCTAssertTrue(args[1].contains("quoted form of (item 1 of argv)"))
+        XCTAssertTrue(args[1].contains("quoted form of (item 2 of argv)"))
+        XCTAssertEqual(args[2], "--")
+        XCTAssertEqual(args[3], helperPath)
+        XCTAssertEqual(args[4], "cool")
+    }
+
+    func testNetworkCounterDeltaAndWraparound() {
+        // 64-bit monotonic increase and reset guard.
+        XCTAssertEqual(NetworkProvider.byteDelta(current: 1_500, previous: 1_000, is64Bit: true), 500)
+        XCTAssertEqual(NetworkProvider.byteDelta(current: 500, previous: 1_000, is64Bit: true), 0)
+
+        // 32-bit wraparound across UInt32.max boundary.
+        let prev = UInt64(UInt32.max) - 99
+        let curr: UInt64 = 50
+        XCTAssertEqual(NetworkProvider.byteDelta(current: curr, previous: prev, is64Bit: false), 150)
+    }
+
+    func testProcessProviderListsMoreThanFiftyProcessesOnLiveMacOS() {
+        let provider = ProcessProvider()
+        let pids = provider.listAllPIDs()
+        // Catches any regression dividing `proc_listallpids` PID count by `MemoryLayout<pid_t>.stride`.
+        XCTAssertGreaterThan(pids.count, 50)
+    }
+
+    func testProcessProviderRejectsSelfTermination() {
+        let provider = ProcessProvider()
+        let selfPID = getpid()
+
+        let softResult = provider.terminateProcess(pid: selfPID, force: false)
+        if case .failure(let error) = softResult {
+            XCTAssertEqual(error as? MetricsStoreError, .cannotTerminateSelf)
+        } else {
+            XCTFail("Expected cannotTerminateSelf when attempting to terminate own PID")
+        }
+
+        let forceResult = provider.terminateProcess(pid: selfPID, force: true)
+        if case .failure(let error) = forceResult {
+            XCTAssertEqual(error as? MetricsStoreError, .cannotTerminateSelf)
+        } else {
+            XCTFail("Expected cannotTerminateSelf when attempting to force-terminate own PID")
+        }
     }
 
     // MARK: - Live Non-Root Smoke Tests
@@ -293,5 +352,15 @@ final class NisseCoreTests: XCTestCase {
 
         store.setPopoverVisible(false)
         store.stopMenuBarPolling()
+
+        // Allow any already-dispatched sample to settle, then verify popover polling stops.
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let countAfterClose = store.popoverSampleCountForTesting
+        try await Task.sleep(nanoseconds: 1_300_000_000)
+        XCTAssertEqual(
+            store.popoverSampleCountForTesting,
+            countAfterClose,
+            "Popover polling must stop after setPopoverVisible(false)"
+        )
     }
 }

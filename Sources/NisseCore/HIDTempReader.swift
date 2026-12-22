@@ -17,16 +17,16 @@ public final class HIDTempReader: @unchecked Sendable {
     private static let kIOHIDEventTypeTemperature: Int32 = 15
     private static let kIOHIDEventFieldTemperatureLevel: Int32 = 15 << 16
 
-    private typealias CreateClientFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
+    private typealias CreateClientFn = @convention(c) (CFAllocator?) -> Unmanaged<CFTypeRef>?
     private typealias SetMatchingFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Void
     private typealias CopyServicesFn = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
     private typealias CopyPropertyFn = @convention(c) (UnsafeRawPointer, CFString) -> Unmanaged<CFTypeRef>?
-    private typealias CopyEventFn = @convention(c) (UnsafeRawPointer, Int32, Int32, Int32) -> UnsafeMutableRawPointer?
+    private typealias CopyEventFn = @convention(c) (UnsafeRawPointer, Int32, UnsafeRawPointer?, UInt32) -> Unmanaged<CFTypeRef>?
     private typealias GetFloatValueFn = @convention(c) (UnsafeRawPointer, Int32) -> Double
 
     private let lock = NSLock()
     private var iokitHandle: UnsafeMutableRawPointer?
-    private var client: UnsafeMutableRawPointer?
+    private var client: CFTypeRef?
 
     private var copyServicesFn: CopyServicesFn?
     private var copyPropertyFn: CopyPropertyFn?
@@ -39,10 +39,8 @@ public final class HIDTempReader: @unchecked Sendable {
 
     deinit {
         lock.lock()
-        if let client {
-            Unmanaged<AnyObject>.fromOpaque(client).release()
-            self.client = nil
-        }
+        // Release the CoreFoundation client object before closing the IOKit dynamic library handle.
+        self.client = nil
         if let iokitHandle {
             dlclose(iokitHandle)
             self.iokitHandle = nil
@@ -65,7 +63,8 @@ public final class HIDTempReader: @unchecked Sendable {
             return HIDTemperatureReading(cpuCelsius: nil, gpuCelsius: nil)
         }
 
-        guard let servicesUnmanaged = copyServicesFn(client) else {
+        let clientPtr = Unmanaged.passUnretained(client).toOpaque()
+        guard let servicesUnmanaged = copyServicesFn(clientPtr) else {
             return HIDTemperatureReading(cpuCelsius: nil, gpuCelsius: nil)
         }
         let services = servicesUnmanaged.takeRetainedValue()
@@ -86,11 +85,11 @@ public final class HIDTempReader: @unchecked Sendable {
             let category = Self.classifySensor(productName)
             guard category != .other else { continue }
 
-            guard let eventPtr = copyEventFn(servicePtr, Self.kIOHIDEventTypeTemperature, 0, 0) else {
+            guard let eventUnmanaged = copyEventFn(servicePtr, Self.kIOHIDEventTypeTemperature, nil, 0) else {
                 continue
             }
-            let temp = getFloatValueFn(eventPtr, Self.kIOHIDEventFieldTemperatureLevel)
-            Unmanaged<AnyObject>.fromOpaque(eventPtr).release()
+            let event = eventUnmanaged.takeRetainedValue()
+            let temp = getFloatValueFn(Unmanaged.passUnretained(event).toOpaque(), Self.kIOHIDEventFieldTemperatureLevel)
 
             guard temp.isFinite, temp >= 15.0, temp <= 125.0 else { continue }
 
@@ -162,7 +161,7 @@ public final class HIDTempReader: @unchecked Sendable {
         let copyEventFn = unsafeBitCast(copyEventSym, to: CopyEventFn.self)
         let getFloatValueFn = unsafeBitCast(getFloatSym, to: GetFloatValueFn.self)
 
-        guard let hidClient = createFn(kCFAllocatorDefault) else {
+        guard let hidClient = createFn(kCFAllocatorDefault)?.takeRetainedValue() else {
             dlclose(handle)
             return
         }
@@ -171,7 +170,7 @@ public final class HIDTempReader: @unchecked Sendable {
             "PrimaryUsagePage": 0xFF00,
             "PrimaryUsage": 5
         ]
-        setMatchingFn(hidClient, matching as CFDictionary)
+        setMatchingFn(Unmanaged.passUnretained(hidClient).toOpaque(), matching as CFDictionary)
 
         self.iokitHandle = handle
         self.client = hidClient

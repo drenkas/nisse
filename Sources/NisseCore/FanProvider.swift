@@ -20,6 +20,77 @@ public enum FanControlError: Error, LocalizedError, Sendable, Equatable {
 
 /// Reads live SMC fan telemetry and invokes the privileged fan helper for mode changes.
 public final class FanProvider: @unchecked Sendable {
+    private static let appleScriptSource = """
+    on run argv
+        do shell script (quoted form of (item 1 of argv)) & " " & (quoted form of (item 2 of argv)) with administrator privileges
+    end run
+    """
+
+    private final class OSAScriptProcessState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+        private var resumed = false
+        private var stderrData = Data()
+        private var terminationStatus: Int32 = -1
+
+        func registerAndCheckCancelled(_ process: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            self.process = process
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let runningProcess = process
+            lock.unlock()
+
+            if let runningProcess, runningProcess.isRunning {
+                runningProcess.terminate()
+            }
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func setStderrData(_ data: Data) {
+            lock.lock()
+            stderrData = data
+            lock.unlock()
+        }
+
+        func setTerminationStatus(_ status: Int32) {
+            lock.lock()
+            terminationStatus = status
+            lock.unlock()
+        }
+
+        func snapshotCompletion() -> (cancelled: Bool, status: Int32, stderrData: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (cancelled, terminationStatus, stderrData)
+        }
+
+        func resumeOnce(
+            _ continuation: CheckedContinuation<Result<Void, FanControlError>, Never>,
+            with result: Result<Void, FanControlError>
+        ) {
+            lock.lock()
+            guard !resumed else {
+                lock.unlock()
+                return
+            }
+            resumed = true
+            lock.unlock()
+            continuation.resume(returning: result)
+        }
+    }
+
     private let lock = NSLock()
     private let smcClient: SMCClient
     private var requestedManualMode: FanMode?
@@ -112,13 +183,18 @@ public final class FanProvider: @unchecked Sendable {
             candidates.append(execDir + "/nisse-fan-helper")
         }
 
-        // 3. SwiftPM build outputs relative to current working directory.
+        #if DEBUG
+        // 3. SwiftPM build outputs relative to current working directory (debug builds only).
         let cwd = fm.currentDirectoryPath
         candidates.append(cwd + "/.build/release/NisseFanHelper")
         candidates.append(cwd + "/.build/debug/NisseFanHelper")
+        #endif
 
         for path in candidates where fm.isExecutableFile(atPath: path) {
-            return path
+            let url = URL(fileURLWithPath: path)
+            if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                return path
+            }
         }
         return nil
     }
@@ -129,12 +205,8 @@ public final class FanProvider: @unchecked Sendable {
             return .failure(.helperNotFound)
         }
 
-        let escapedShellPath = Self.shellSingleQuoteEscape(helperPath)
-        let shellCommand = "\(escapedShellPath) \(mode.rawValue)"
-        let appleScriptCommand = "do shell script \"\(Self.appleScriptStringEscape(shellCommand))\" with administrator privileges"
-
-        let result = await runOSAScript(script: appleScriptCommand)
-        if case .success = result {
+        let result = await runOSAScript(helperPath: helperPath, mode: mode)
+        if !Task.isCancelled, case .success = result {
             lock.withLock {
                 requestedManualMode = (mode == .auto) ? nil : mode
             }
@@ -142,55 +214,101 @@ public final class FanProvider: @unchecked Sendable {
         return result
     }
 
-    private func runOSAScript(script: String) async -> Result<Void, FanControlError> {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+    static func appleScriptArguments(helperPath: String, mode: FanMode) -> [String] {
+        [
+            "-e",
+            appleScriptSource,
+            "--",
+            helperPath,
+            mode.rawValue
+        ]
+    }
+
+    private func runOSAScript(helperPath: String, mode: FanMode) async -> Result<Void, FanControlError> {
+        let state = OSAScriptProcessState()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || state.isCancelled {
+                    state.resumeOnce(continuation, with: .failure(.userCanceled))
+                    return
+                }
+
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                process.arguments = ["-e", script]
+                process.arguments = Self.appleScriptArguments(helperPath: helperPath, mode: mode)
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()
                 process.standardOutput = stdoutPipe
                 process.standardError = stderrPipe
 
+                if state.registerAndCheckCancelled(process) {
+                    state.resumeOnce(continuation, with: .failure(.userCanceled))
+                    return
+                }
+
+                let group = DispatchGroup()
+                group.enter()
+                process.terminationHandler = { terminated in
+                    state.setTerminationStatus(terminated.terminationStatus)
+                    group.leave()
+                }
+
                 do {
                     try process.run()
-                    process.waitUntilExit()
                 } catch {
-                    continuation.resume(returning: .failure(.helperFailed(error.localizedDescription)))
+                    process.terminationHandler = nil
+                    group.leave()
+                    state.resumeOnce(continuation, with: .failure(.helperFailed(error.localizedDescription)))
                     return
                 }
 
-                let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                let stderrText = String(decoding: stderrData, as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                if process.terminationStatus == 0 {
-                    continuation.resume(returning: .success(()))
-                    return
+                if state.isCancelled && process.isRunning {
+                    process.terminate()
                 }
 
-                if stderrText.contains("-128") || stderrText.localizedCaseInsensitiveContains("User canceled") {
-                    continuation.resume(returning: .failure(.userCanceled))
-                    return
+                // Drain stdout and stderr concurrently to prevent pipe buffer deadlocks.
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
                 }
 
-                let conciseError = Self.conciseErrorMessage(from: stderrText)
-                continuation.resume(returning: .failure(.helperFailed(conciseError)))
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    state.setStderrData(data)
+                    group.leave()
+                }
+
+                group.notify(queue: .global(qos: .userInitiated)) {
+                    let snapshot = state.snapshotCompletion()
+                    if snapshot.cancelled {
+                        state.resumeOnce(continuation, with: .failure(.userCanceled))
+                        return
+                    }
+
+                    if snapshot.status == 0 {
+                        state.resumeOnce(continuation, with: .success(()))
+                        return
+                    }
+
+                    let stderrText = String(decoding: snapshot.stderrData, as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    if stderrText.contains("-128") || stderrText.localizedCaseInsensitiveContains("User canceled") {
+                        state.resumeOnce(continuation, with: .failure(.userCanceled))
+                        return
+                    }
+
+                    let conciseError = Self.conciseErrorMessage(from: stderrText)
+                    state.resumeOnce(continuation, with: .failure(.helperFailed(conciseError)))
+                }
             }
+        } onCancel: {
+            state.cancel()
         }
-    }
-
-    static func shellSingleQuoteEscape(_ path: String) -> String {
-        let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
-        return "'\(escaped)'"
-    }
-
-    static func appleScriptStringEscape(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     private static func conciseErrorMessage(from stderr: String) -> String {

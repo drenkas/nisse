@@ -3,18 +3,21 @@ import Foundation
 
 /// Provides hardware, OS version, and formatted uptime metadata for the popover header.
 public final class SystemInfoProvider: Sendable {
-    public init() {}
+    private let cachedChipName: String
+
+    public init() {
+        self.cachedChipName = Self.readChipName()
+    }
 
     /// Collects current system info, optionally incorporating GPU core count from `GPUProvider`.
     public func sample(gpuCoreCount: Int?) -> SystemInfo {
-        let chipName = readChipName()
         let totalMemoryGB = Int((Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0).rounded())
         let osVersion = readOSVersion()
         let uptimeFormatted = Self.formatUptime(seconds: readUptimeSeconds())
         let cpuCoreCount = ProcessInfo.processInfo.processorCount
 
         return SystemInfo(
-            chipName: chipName,
+            chipName: cachedChipName,
             totalMemoryGB: totalMemoryGB,
             osVersion: osVersion,
             uptimeFormatted: uptimeFormatted,
@@ -44,7 +47,7 @@ public final class SystemInfoProvider: Sendable {
         return "up \(mins) \(minUnit)"
     }
 
-    private func readChipName() -> String {
+    private static func readChipName() -> String {
         var size: size_t = 0
         guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 0 else {
             return "Apple Silicon"

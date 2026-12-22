@@ -8,6 +8,7 @@ public enum MetricsStoreError: Error, LocalizedError, Sendable, Equatable {
     case processNotFound(Int32)
     case permissionDenied(Int32)
     case terminationFailed(Int32, Int32)
+    case cannotTerminateSelf
 
     public var errorDescription: String? {
         switch self {
@@ -19,6 +20,8 @@ public enum MetricsStoreError: Error, LocalizedError, Sendable, Equatable {
             return "Permission denied when signaling process \(pid)."
         case .terminationFailed(let pid, let code):
             return "Failed to terminate process \(pid) (errno \(code))."
+        case .cannotTerminateSelf:
+            return "Cannot terminate Nisse itself."
         }
     }
 }
@@ -76,11 +79,15 @@ private final class TelemetryCoordinator: @unchecked Sendable {
         isApplyingFanMode: Bool,
         fanLastError: String?
     ) -> (popover: PopoverSnapshot, menuBar: MenuBarSnapshot) {
-        // Read IOHID once per tick and share across CPU and GPU providers.
-        let hidTemps = hidTempReader.readTemperatures()
+        // Query SMC first and only fall back to IOHID when either CPU or GPU temperature is missing.
+        let smcCPUTemp = smcClient.readCPUTemperature()
+        let smcGPUTemp = smcClient.readGPUTemperature()
+        let hidTemps: HIDTemperatureReading? = (smcCPUTemp == nil || smcGPUTemp == nil)
+            ? hidTempReader.readTemperatures()
+            : nil
 
-        let cpu = cpuProvider.sample(cachedHIDTemp: hidTemps.cpuCelsius)
-        let gpu = gpuProvider.sample(cachedHIDTemp: hidTemps.gpuCelsius)
+        let cpu = cpuProvider.sample(resolvedTemperature: smcCPUTemp ?? hidTemps?.cpuCelsius)
+        let gpu = gpuProvider.sample(resolvedTemperature: smcGPUTemp ?? hidTemps?.gpuCelsius)
         let memory = memoryProvider.sample()
         let disk = diskProvider.sample()
         let network = networkProvider.sample()
@@ -130,7 +137,8 @@ private final class TelemetryCoordinator: @unchecked Sendable {
             guard let self else { return }
             self.popoverTimer?.cancel()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(50))
+            // Delay the first timer tick by `interval` because `setPopoverVisible(true)` triggers an immediate sample.
+            timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
             timer.setEventHandler(handler: handler)
             self.popoverTimer = timer
             timer.resume()
@@ -162,7 +170,7 @@ public final class MetricsStore: ObservableObject {
             guard oldValue != processSort else { return }
             reSortCurrentProcesses()
             if isPopoverVisible {
-                refreshNow()
+                sampleProcessesOnlyAsync()
             }
         }
     }
@@ -172,8 +180,10 @@ public final class MetricsStore: ObservableObject {
     private var isMenuBarPolling: Bool = false
     private var isPopoverVisible: Bool = false
     private var isApplyingFanMode: Bool = false
+    private var applyingFanMode: FanMode?
     private var fanLastError: String?
     private var fanModeTask: Task<Void, Never>?
+    private(set) var popoverSampleCountForTesting: Int = 0
 
     public init(
         menuBar: MenuBarSnapshot = .placeholder,
@@ -225,6 +235,24 @@ public final class MetricsStore: ObservableObject {
             refreshNow()
         } else {
             coordinator.stopPopoverTimer()
+            coordinator.processProvider.resetBaseline()
+            fanLastError = nil
+            if popover.fan.lastError != nil {
+                updateFanMetrics { current in
+                    FanMetrics(
+                        isAvailable: current.isAvailable,
+                        fanCount: current.fanCount,
+                        currentRPM: current.currentRPM,
+                        minRPM: current.minRPM,
+                        maxRPM: current.maxRPM,
+                        speedPercent: current.speedPercent,
+                        mode: current.mode,
+                        statusDescription: current.statusDescription,
+                        isApplyingMode: current.isApplyingMode,
+                        lastError: nil
+                    )
+                }
+            }
         }
     }
 
@@ -241,6 +269,7 @@ public final class MetricsStore: ObservableObject {
     public func setFanMode(_ mode: FanMode) {
         fanModeTask?.cancel()
         isApplyingFanMode = true
+        applyingFanMode = mode
         fanLastError = nil
 
         updateFanMetrics { current in
@@ -266,6 +295,7 @@ public final class MetricsStore: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isApplyingFanMode = false
+                self.applyingFanMode = nil
 
                 switch result {
                 case .success:
@@ -291,6 +321,8 @@ public final class MetricsStore: ObservableObject {
                             lastError: message
                         )
                     }
+                    // Refresh live SMC state immediately so optimistic mode/status reverts cleanly.
+                    self.samplePopoverAsync()
                 }
             }
         }
@@ -346,8 +378,81 @@ public final class MetricsStore: ObservableObject {
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.popover = result.popover
+                self.popoverSampleCountForTesting += 1
+
+                let resolvedFan: FanMetrics
+                if self.isApplyingFanMode, let targetMode = self.applyingFanMode {
+                    // Preserve optimistic applying state while the privileged helper is still running.
+                    let liveFan = result.popover.fan
+                    resolvedFan = FanMetrics(
+                        isAvailable: liveFan.isAvailable,
+                        fanCount: liveFan.fanCount,
+                        currentRPM: liveFan.currentRPM,
+                        minRPM: liveFan.minRPM,
+                        maxRPM: liveFan.maxRPM,
+                        speedPercent: liveFan.speedPercent,
+                        mode: targetMode,
+                        statusDescription: "Applying \(targetMode.displayLabel)...",
+                        isApplyingMode: true,
+                        lastError: nil
+                    )
+                } else {
+                    let liveFan = result.popover.fan
+                    resolvedFan = FanMetrics(
+                        isAvailable: liveFan.isAvailable,
+                        fanCount: liveFan.fanCount,
+                        currentRPM: liveFan.currentRPM,
+                        minRPM: liveFan.minRPM,
+                        maxRPM: liveFan.maxRPM,
+                        speedPercent: liveFan.speedPercent,
+                        mode: liveFan.mode,
+                        statusDescription: liveFan.statusDescription,
+                        isApplyingMode: false,
+                        lastError: self.fanLastError
+                    )
+                }
+
+                let resolvedProcesses: [ProcessEntry]
+                if sortField == self.processSort {
+                    resolvedProcesses = result.popover.topProcesses
+                } else {
+                    // Avoid overwriting a newer sort selection with an out-of-order async sample.
+                    resolvedProcesses = ProcessProvider.sort(self.popover.topProcesses, by: self.processSort)
+                }
+
+                self.popover = PopoverSnapshot(
+                    systemInfo: result.popover.systemInfo,
+                    cpu: result.popover.cpu,
+                    gpu: result.popover.gpu,
+                    memory: result.popover.memory,
+                    disk: result.popover.disk,
+                    network: result.popover.network,
+                    fan: resolvedFan,
+                    topProcesses: resolvedProcesses
+                )
                 self.menuBar = result.menuBar
+            }
+        }
+    }
+
+    private func sampleProcessesOnlyAsync() {
+        let coordinator = self.coordinator
+        let sortField = self.processSort
+
+        coordinator.queue.async { [weak self] in
+            let processes = coordinator.processProvider.sampleTopProcesses(sortedBy: sortField, limit: 6)
+            Task { @MainActor [weak self] in
+                guard let self, sortField == self.processSort else { return }
+                self.popover = PopoverSnapshot(
+                    systemInfo: self.popover.systemInfo,
+                    cpu: self.popover.cpu,
+                    gpu: self.popover.gpu,
+                    memory: self.popover.memory,
+                    disk: self.popover.disk,
+                    network: self.popover.network,
+                    fan: self.popover.fan,
+                    topProcesses: processes
+                )
             }
         }
     }

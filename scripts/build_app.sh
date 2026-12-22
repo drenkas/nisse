@@ -103,4 +103,8 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
+echo "Ad-hoc signing helper and app bundle..."
+codesign --force --sign - "$HELPERS_DIR/nisse-fan-helper"
+codesign --force --sign - "$APP_BUNDLE"
+
 echo "Packaged ${APP_BUNDLE} successfully."

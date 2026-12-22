@@ -146,7 +146,7 @@ public final class SMCClient: @unchecked Sendable {
     private var keyInfoCache: [UInt32: SMCKeyDataKeyInfo] = [:]
 
     public init() {
-        _ = openConnectionLocked()
+        _ = try? openConnectionLocked()
     }
 
     deinit {
@@ -346,7 +346,7 @@ public final class SMCClient: @unchecked Sendable {
         guard let rawCount = readKey("FNum") else {
             return SMCFanInfo(fanCount: 0, fans: [])
         }
-        let count = max(0, min(8, Int(rawCount.rounded())))
+        let count = Self.clampedInt(rawCount, min: 0, max: 8)
         guard count > 0 else {
             return SMCFanInfo(fanCount: 0, fans: [])
         }
@@ -355,16 +355,16 @@ public final class SMCClient: @unchecked Sendable {
         readings.reserveCapacity(count)
 
         for index in 0..<count {
-            let actual = Int((readKey("F\(index)Ac") ?? 0).rounded())
-            let minRPM = Int((readKey("F\(index)Mn") ?? 0).rounded())
-            let maxRPM = Int((readKey("F\(index)Mx") ?? 0).rounded())
-            let modeRaw = Int((readKey("F\(index)Md") ?? 0).rounded())
+            let actual = Self.clampedInt(readKey("F\(index)Ac"), min: 0, max: 100_000)
+            let minRPM = Self.clampedInt(readKey("F\(index)Mn"), min: 0, max: 100_000)
+            let maxRPM = Self.clampedInt(readKey("F\(index)Mx"), min: 0, max: 100_000)
+            let modeRaw = Self.clampedInt(readKey("F\(index)Md"), min: 0, max: 255)
             readings.append(
                 SMCSingleFanReading(
                     index: index,
-                    actualRPM: max(0, actual),
-                    minRPM: max(0, minRPM),
-                    maxRPM: max(0, maxRPM),
+                    actualRPM: actual,
+                    minRPM: minRPM,
+                    maxRPM: maxRPM,
                     modeRaw: modeRaw
                 )
             )
@@ -378,20 +378,17 @@ public final class SMCClient: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard ensureConnectionLocked() else {
-            throw SMCError.serviceNotFound
-        }
+        try ensureConnectionLocked()
 
-        let rawCount = (try? readKeyLocked("FNum")) ?? 0
-        let fanCount = max(0, min(8, Int(rawCount.rounded())))
+        let rawCount = try? readKeyLocked("FNum")
+        let fanCount = Self.clampedInt(rawCount, min: 0, max: 8)
         guard fanCount > 0 else {
             throw SMCError.noFansAvailable
         }
 
         switch mode {
         case .auto:
-            // Clear thermalmonitord unlock key if supported on this Mac.
-            _ = try? writeKeyLocked("Ftst", value: 0)
+            // Restore all fans to automatic control before clearing the thermalmonitord unlock key.
             var lastError: Error?
             for index in 0..<fanCount {
                 do {
@@ -400,6 +397,7 @@ public final class SMCClient: @unchecked Sendable {
                     lastError = error
                 }
             }
+            _ = try? writeKeyLocked("Ftst", value: 0)
             if let lastError {
                 throw lastError
             }
@@ -433,9 +431,10 @@ public final class SMCClient: @unchecked Sendable {
                     }
                 }
 
-                let minRPM = (try? readKeyLocked("F\(index)Mn")) ?? 1200.0
-                let maxRPM = (try? readKeyLocked("F\(index)Mx")) ?? 5500.0
-                let safeMax = max(minRPM, maxRPM)
+                let rawMin = (try? readKeyLocked("F\(index)Mn")).flatMap { $0.isFinite ? $0 : nil } ?? 1200.0
+                let rawMax = (try? readKeyLocked("F\(index)Mx")).flatMap { $0.isFinite ? $0 : nil } ?? 5500.0
+                let minRPM = max(0.0, min(100_000.0, rawMin))
+                let safeMax = max(minRPM, min(100_000.0, rawMax))
                 let targetRPM: Double
                 switch mode {
                 case .cool:
@@ -466,30 +465,32 @@ public final class SMCClient: @unchecked Sendable {
         return sum / Double(count)
     }
 
-    @discardableResult
-    private func openConnectionLocked() -> Bool {
-        if connection != 0 { return true }
-        guard let matching = IOServiceMatching("AppleSMC") else { return false }
+    private func openConnectionLocked() throws {
+        if connection != 0 { return }
+        guard let matching = IOServiceMatching("AppleSMC") else {
+            throw SMCError.serviceNotFound
+        }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
-        guard service != 0 else { return false }
+        guard service != 0 else {
+            throw SMCError.serviceNotFound
+        }
         defer { IOObjectRelease(service) }
 
         var conn: io_connect_t = 0
         let result = IOServiceOpen(service, mach_task_self_, 0, &conn)
-        guard result == kIOReturnSuccess else { return false }
+        guard result == kIOReturnSuccess else {
+            throw SMCError.openFailed(result)
+        }
         connection = conn
-        return true
     }
 
-    private func ensureConnectionLocked() -> Bool {
-        if connection != 0 { return true }
-        return openConnectionLocked()
+    private func ensureConnectionLocked() throws {
+        if connection != 0 { return }
+        try openConnectionLocked()
     }
 
     private func callSMCLocked(input: SMCKeyData) throws -> SMCKeyData {
-        guard ensureConnectionLocked() else {
-            throw SMCError.serviceNotFound
-        }
+        try ensureConnectionLocked()
 
         var inputStruct = input
         var outputStruct = SMCKeyData()
@@ -549,6 +550,10 @@ public final class SMCClient: @unchecked Sendable {
         let info = try getKeyInfoLocked(keyCode: keyCode)
         let dataType = Self.decodeFourCC(info.dataType)
 
+        guard info.dataSize > 0, info.dataSize <= 32 else {
+            throw SMCError.unsupportedDataType(dataType)
+        }
+
         guard let encoded = Self.encodeValue(value, dataType: dataType, dataSize: Int(info.dataSize)) else {
             throw SMCError.unsupportedDataType(dataType)
         }
@@ -560,6 +565,14 @@ public final class SMCClient: @unchecked Sendable {
         Self.writeBytes(encoded, into: &input.bytes)
 
         _ = try callSMCLocked(input: input)
+    }
+
+    static func clampedInt(_ value: Double?, min minValue: Int, max maxValue: Int) -> Int {
+        guard let value, value.isFinite else { return minValue }
+        let rounded = value.rounded()
+        if rounded <= Double(minValue) { return minValue }
+        if rounded >= Double(maxValue) { return maxValue }
+        return Int(rounded)
     }
 
     private static func extractBytes(_ tuple: SMCBytes32, count: Int) -> [UInt8] {

@@ -23,13 +23,21 @@ public final class CPUProvider: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let hostPort: mach_port_t
     private let smcClient: SMCClient
     private let hidTempReader: HIDTempReader
     private var previousTicks: [CoreTicks] = []
 
     public init(smcClient: SMCClient = SMCClient(), hidTempReader: HIDTempReader = HIDTempReader()) {
+        self.hostPort = mach_host_self()
         self.smcClient = smcClient
         self.hidTempReader = hidTempReader
+    }
+
+    deinit {
+        if hostPort != MACH_PORT_NULL {
+            mach_port_deallocate(mach_task_self_, hostPort)
+        }
     }
 
     /// Lightweight sampling path for menu bar updates (total CPU % + CPU temp without per-core array allocation).
@@ -41,14 +49,19 @@ public final class CPUProvider: @unchecked Sendable {
 
     /// Full CPU telemetry sampling including per-core utilization and temperature.
     public func sample(cachedHIDTemp: Double? = nil) -> CPUMetrics {
-        let (totalPercent, perCore) = readCoreUsages()
         let temp = readCPUTemperature(cachedHIDTemp: cachedHIDTemp)
+        return sample(resolvedTemperature: temp)
+    }
+
+    /// Full CPU telemetry sampling using a pre-resolved temperature value to avoid duplicate SMC/HID reads.
+    func sample(resolvedTemperature: Double?) -> CPUMetrics {
+        let (totalPercent, perCore) = readCoreUsages()
         let coreCount = perCore.isEmpty ? ProcessInfo.processInfo.processorCount : perCore.count
 
         return CPUMetrics(
             totalUsagePercent: totalPercent,
             perCoreUsage: perCore,
-            temperatureCelsius: temp,
+            temperatureCelsius: resolvedTemperature,
             coreCount: coreCount,
             status: LoadStatus.from(usagePercent: totalPercent)
         )
@@ -70,7 +83,7 @@ public final class CPUProvider: @unchecked Sendable {
         var numCPUInfo: mach_msg_type_number_t = 0
 
         let kr = host_processor_info(
-            mach_host_self(),
+            hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &numCPUs,
             &cpuInfoPtr,
@@ -139,7 +152,7 @@ public final class CPUProvider: @unchecked Sendable {
         var numCPUInfo: mach_msg_type_number_t = 0
 
         let kr = host_processor_info(
-            mach_host_self(),
+            hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &numCPUs,
             &cpuInfoPtr,

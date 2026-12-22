@@ -3,15 +3,26 @@ import Foundation
 
 /// Samples macOS memory breakdown and memory pressure using Mach VM statistics and sysctl.
 public final class MemoryProvider: Sendable {
-    public init() {}
+    private let hostPort: mach_port_t
+    private let pageSize64: UInt64
+
+    public init() {
+        let port = mach_host_self()
+        self.hostPort = port
+        var pageSize: vm_size_t = 0
+        host_page_size(port, &pageSize)
+        self.pageSize64 = UInt64(pageSize > 0 ? pageSize : 4096)
+    }
+
+    deinit {
+        if hostPort != MACH_PORT_NULL {
+            mach_port_deallocate(mach_task_self_, hostPort)
+        }
+    }
 
     /// Samples detailed memory metrics following Activity Monitor's accounting formula.
     public func sample() -> MemoryMetrics {
         let totalBytes = ProcessInfo.processInfo.physicalMemory
-
-        var pageSize: vm_size_t = 0
-        host_page_size(mach_host_self(), &pageSize)
-        let pageSize64 = UInt64(pageSize > 0 ? pageSize : 4096)
 
         var vmStats = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(
@@ -20,7 +31,7 @@ public final class MemoryProvider: Sendable {
 
         let kr = withUnsafeMutablePointer(to: &vmStats) { statsPtr -> kern_return_t in
             statsPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, intPtr, &count)
             }
         }
 

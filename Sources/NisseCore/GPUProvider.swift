@@ -34,12 +34,17 @@ public final class GPUProvider: @unchecked Sendable {
 
     /// Samples current GPU metrics and appends utilization to the 30-sample sparkline ring buffer.
     public func sample(cachedHIDTemp: Double? = nil) -> GPUMetrics {
-        let (utilization, detectedCores) = queryIOAccelerator()
-        let clampedUtil = min(100.0, max(0.0, utilization.isFinite ? utilization : 0.0))
-
         let temp = smcClient.readGPUTemperature()
             ?? cachedHIDTemp
             ?? hidTempReader.readTemperatures().gpuCelsius
+        return sample(resolvedTemperature: temp)
+    }
+
+    /// Samples GPU metrics using a pre-resolved temperature value to avoid duplicate SMC/HID reads.
+    func sample(resolvedTemperature: Double?) -> GPUMetrics {
+        let (utilization, detectedCores) = queryIOAccelerator()
+        let clampedUtil = min(100.0, max(0.0, utilization.isFinite ? utilization : 0.0))
+
         let powerWatts = smcClient.readGPUPowerWatts()
 
         lock.lock()
@@ -53,7 +58,7 @@ public final class GPUProvider: @unchecked Sendable {
 
         return GPUMetrics(
             utilizationPercent: clampedUtil,
-            temperatureCelsius: temp,
+            temperatureCelsius: resolvedTemperature,
             powerWatts: powerWatts,
             coreCount: cores,
             status: LoadStatus.from(usagePercent: clampedUtil),

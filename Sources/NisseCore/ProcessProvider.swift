@@ -5,12 +5,20 @@ import Foundation
 /// Samples running macOS processes using libproc (`proc_listallpids` / `proc_pidinfo`)
 /// with accurate Mach-timebase delta CPU percentages and process control helpers.
 public final class ProcessProvider: @unchecked Sendable {
+    private struct ProcessKey: Hashable {
+        let pid: Int32
+        let startTimeSec: UInt64
+        let startTimeUsec: UInt64
+    }
+
+    private static let maxBaselineAgeNs: UInt64 = 5_000_000_000
+
     private let lock = NSLock()
     private let timebaseNumer: UInt64
     private let timebaseDenom: UInt64
     private let currentUID: uid_t
 
-    private var previousCPUTimesNs: [Int32: UInt64] = [:]
+    private var previousCPUTimesNs: [ProcessKey: UInt64] = [:]
     private var previousSampleTimeNs: UInt64 = 0
 
     public init() {
@@ -21,17 +29,36 @@ public final class ProcessProvider: @unchecked Sendable {
         self.currentUID = getuid()
     }
 
+    /// Clears the stored CPU time baseline so the next sample does not compute stale averages.
+    public func resetBaseline() {
+        lock.lock()
+        previousCPUTimesNs.removeAll()
+        previousSampleTimeNs = 0
+        lock.unlock()
+    }
+
+    /// Returns all currently active PIDs reported by `proc_listallpids`.
+    func listAllPIDs() -> [pid_t] {
+        // `proc_listallpids(nil, 0)` returns the number of PIDs, not bytes.
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return [] }
+
+        var pids = [pid_t](repeating: 0, count: Int(estimatedCount) + 64)
+        let bufferByteSize = Int32(pids.count * MemoryLayout<pid_t>.stride)
+        // `proc_listallpids` returns the number of PIDs filled into the buffer.
+        let actualCount = proc_listallpids(&pids, bufferByteSize)
+        guard actualCount > 0 else { return [] }
+
+        let pidCount = min(pids.count, Int(actualCount))
+        return Array(pids.prefix(pidCount))
+    }
+
     /// Samples running processes, sorts by the specified criterion, and returns the top `limit` entries.
     public func sampleTopProcesses(sortedBy sortField: ProcessSortField, limit: Int = 6) -> [ProcessEntry] {
-        let bufferSize = proc_listallpids(nil, 0)
-        guard bufferSize > 0 else { return [] }
+        let pids = listAllPIDs()
+        guard !pids.isEmpty else { return [] }
 
-        let estimatedCount = Int(bufferSize) / MemoryLayout<pid_t>.stride + 64
-        var pids = [pid_t](repeating: 0, count: estimatedCount)
-        let bytesFilled = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
-        guard bytesFilled > 0 else { return [] }
-
-        let pidCount = min(pids.count, Int(bytesFilled) / MemoryLayout<pid_t>.stride)
+        let pidCount = pids.count
         let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
         lock.lock()
@@ -39,9 +66,10 @@ public final class ProcessProvider: @unchecked Sendable {
         let prevTimeNs = previousSampleTimeNs
         lock.unlock()
 
-        let elapsedNs: UInt64 = (prevTimeNs > 0 && nowNs > prevTimeNs) ? (nowNs - prevTimeNs) : 0
+        let rawElapsedNs: UInt64 = (prevTimeNs > 0 && nowNs > prevTimeNs) ? (nowNs - prevTimeNs) : 0
+        let elapsedNs: UInt64 = rawElapsedNs <= Self.maxBaselineAgeNs ? rawElapsedNs : 0
 
-        var nextMap: [Int32: UInt64] = [:]
+        var nextMap: [ProcessKey: UInt64] = [:]
         nextMap.reserveCapacity(pidCount)
 
         var entries: [ProcessEntry] = []
@@ -62,12 +90,18 @@ public final class ProcessProvider: @unchecked Sendable {
             let taskBytes = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &taskInfo, taskInfoSize)
             guard taskBytes == taskInfoSize else { continue }
 
+            let key = ProcessKey(
+                pid: pid,
+                startTimeSec: bsdInfo.pbi_start_tvsec,
+                startTimeUsec: bsdInfo.pbi_start_tvusec
+            )
+
             let totalMachTime = taskInfo.pti_total_user &+ taskInfo.pti_total_system
             let totalNs = machTimeToNanoseconds(totalMachTime)
-            nextMap[pid] = totalNs
+            nextMap[key] = totalNs
 
             let cpuPercent: Double
-            if elapsedNs > 0, let prevNs = prevMap[pid], totalNs >= prevNs {
+            if elapsedNs > 0, let prevNs = prevMap[key], totalNs >= prevNs {
                 let deltaNs = totalNs - prevNs
                 cpuPercent = (Double(deltaNs) / Double(elapsedNs)) * 100.0
             } else {
@@ -138,6 +172,9 @@ public final class ProcessProvider: @unchecked Sendable {
     public func terminateProcess(pid: Int32, force: Bool) -> Result<Void, Error> {
         guard pid > 0 else {
             return .failure(MetricsStoreError.processNotFound(pid))
+        }
+        guard pid != getpid() else {
+            return .failure(MetricsStoreError.cannotTerminateSelf)
         }
 
         if !force, let app = NSRunningApplication(processIdentifier: pid) {
