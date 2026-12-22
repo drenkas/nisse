@@ -152,17 +152,121 @@ final class NisseCoreTests: XCTestCase {
         XCTAssertEqual(HIDTempReader.classifySensor("NAND CH0 temp"), .other)
     }
 
-    func testFanHelperAppleScriptArguments() {
+    func testFanHelperInstallAppleScriptArguments() {
         let helperPath = "/Applications/Nisse's \"App\"\n/Contents/Helpers/nisse-fan-helper"
-        let args = FanProvider.appleScriptArguments(helperPath: helperPath, mode: .cool)
-        XCTAssertEqual(args.count, 5)
+        let args = FanProvider.installAppleScriptArguments(
+            bundledPath: helperPath,
+            username: "dmytrorenkas",
+            mode: .cool
+        )
+        XCTAssertEqual(args.count, 6)
         XCTAssertEqual(args[0], "-e")
         XCTAssertTrue(args[1].contains("on run argv"))
         XCTAssertTrue(args[1].contains("quoted form of (item 1 of argv)"))
         XCTAssertTrue(args[1].contains("quoted form of (item 2 of argv)"))
+        XCTAssertTrue(args[1].contains("quoted form of (item 3 of argv)"))
+        XCTAssertTrue(args[1].contains("/usr/sbin/visudo -cf"))
+        XCTAssertTrue(args[1].contains(FanProvider.installedHelperPath))
+        XCTAssertTrue(args[1].contains(FanProvider.sudoersFilePath))
         XCTAssertEqual(args[2], "--")
         XCTAssertEqual(args[3], helperPath)
-        XCTAssertEqual(args[4], "cool")
+        XCTAssertEqual(args[4], "dmytrorenkas")
+        XCTAssertEqual(args[5], "cool")
+    }
+
+    func testFanHelperUsernameValidation() {
+        XCTAssertTrue(FanProvider.isValidUsername("dmytrorenkas"))
+        XCTAssertTrue(FanProvider.isValidUsername("john.doe_1"))
+        XCTAssertTrue(FanProvider.isValidUsername("user-name.09_A"))
+
+        XCTAssertFalse(FanProvider.isValidUsername(""))
+        XCTAssertFalse(FanProvider.isValidUsername("john doe"))
+        XCTAssertFalse(FanProvider.isValidUsername("john\ndoe"))
+        XCTAssertFalse(FanProvider.isValidUsername("john\n"))
+        XCTAssertFalse(FanProvider.isValidUsername("john'doe"))
+        XCTAssertFalse(FanProvider.isValidUsername("john\"doe"))
+        XCTAssertFalse(FanProvider.isValidUsername("root;rm -rf /"))
+        XCTAssertFalse(FanProvider.isValidUsername("user$name"))
+    }
+
+    func testFanHelperSudoersRuleFormat() {
+        let expected =
+            "dmytrorenkas ALL=(root) NOPASSWD: " +
+            "/Library/PrivilegedHelperTools/com.nisse.fan-helper auto, " +
+            "/Library/PrivilegedHelperTools/com.nisse.fan-helper cool, " +
+            "/Library/PrivilegedHelperTools/com.nisse.fan-helper max"
+
+        XCTAssertEqual(FanProvider.sudoersRule(forUsername: "dmytrorenkas"), expected)
+        XCTAssertFalse(expected.contains("*"))
+        XCTAssertNil(FanProvider.sudoersRule(forUsername: "bad user"))
+        XCTAssertNil(FanProvider.sudoersRule(forUsername: ""))
+    }
+
+    func testFanHelperSHA256Comparison() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("nisse-sha256-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let fileA = tempDir.appendingPathComponent("a.bin")
+        let fileB = tempDir.appendingPathComponent("b.bin")
+        let fileC = tempDir.appendingPathComponent("c.bin")
+        let missing = tempDir.appendingPathComponent("missing.bin")
+
+        try Data("helper-binary-v1".utf8).write(to: fileA)
+        try Data("helper-binary-v1".utf8).write(to: fileB)
+        try Data("helper-binary-v2".utf8).write(to: fileC)
+
+        XCTAssertTrue(FanProvider.filesHaveMatchingSHA256(fileA.path, fileB.path))
+        XCTAssertFalse(FanProvider.filesHaveMatchingSHA256(fileA.path, fileC.path))
+        XCTAssertFalse(FanProvider.filesHaveMatchingSHA256(fileA.path, missing.path))
+    }
+
+    func testFanHelperSudoPasswordRequiredErrorClassification() {
+        XCTAssertTrue(
+            FanProvider.isSudoPasswordRequiredError(
+                exitStatus: 1,
+                stderr: "sudo: a password is required"
+            )
+        )
+        XCTAssertTrue(
+            FanProvider.isSudoPasswordRequiredError(
+                exitStatus: 1,
+                stderr: "sudo: password is required"
+            )
+        )
+        XCTAssertTrue(
+            FanProvider.isSudoPasswordRequiredError(
+                exitStatus: 1,
+                stderr: "dmytrorenkas is not in the sudoers file. This incident will be reported."
+            )
+        )
+        XCTAssertTrue(
+            FanProvider.isSudoPasswordRequiredError(
+                exitStatus: 1,
+                stderr: "Sorry, user dmytrorenkas is not allowed to execute '/Library/PrivilegedHelperTools/com.nisse.fan-helper cool' as root."
+            )
+        )
+
+        // SMC runtime failures from the helper must not be misclassified as sudo auth errors.
+        XCTAssertFalse(
+            FanProvider.isSudoPasswordRequiredError(
+                exitStatus: 1,
+                stderr: "Failed to open AppleSMC connection."
+            )
+        )
+        XCTAssertFalse(
+            FanProvider.isSudoPasswordRequiredError(
+                exitStatus: 2,
+                stderr: "Failed to write SMC key F0Md."
+            )
+        )
+        XCTAssertFalse(
+            FanProvider.isSudoPasswordRequiredError(
+                exitStatus: 0,
+                stderr: "sudo: a password is required"
+            )
+        )
     }
 
     func testNetworkCounterDeltaAndWraparound() {

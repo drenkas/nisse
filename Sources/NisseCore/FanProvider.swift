@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Errors emitted while applying fan modes through the privileged fan helper.
@@ -20,13 +21,51 @@ public enum FanControlError: Error, LocalizedError, Sendable, Equatable {
 
 /// Reads live SMC fan telemetry and invokes the privileged fan helper for mode changes.
 public final class FanProvider: @unchecked Sendable {
-    private static let appleScriptSource = """
-    on run argv
-        do shell script (quoted form of (item 1 of argv)) & " " & (quoted form of (item 2 of argv)) with administrator privileges
-    end run
-    """
+    public static let installedHelperPath = "/Library/PrivilegedHelperTools/com.nisse.fan-helper"
+    public static let sudoersFilePath = "/private/etc/sudoers.d/nisse-fan-helper"
 
-    private final class OSAScriptProcessState: @unchecked Sendable {
+    private static let installAppleScriptSource = #"""
+    on run argv
+        set bundledPath to quoted form of (item 1 of argv)
+        set userName to quoted form of (item 2 of argv)
+        set fanMode to quoted form of (item 3 of argv)
+        set helperDir to "/Library/PrivilegedHelperTools"
+        set helperTmp to "/Library/PrivilegedHelperTools/.com.nisse.fan-helper.tmp"
+        set helperDst to "/Library/PrivilegedHelperTools/com.nisse.fan-helper"
+        set sudoersDir to "/private/etc/sudoers.d"
+        set sudoersDst to "/private/etc/sudoers.d/nisse-fan-helper"
+        set cmd to "set -e; " & ¬
+            "tmp=\"\"; " & ¬
+            "trap 'rm -f " & helperTmp & " ${tmp:+\"$tmp\"}' EXIT; " & ¬
+            "mkdir -p " & helperDir & " && chmod 1755 " & helperDir & "; " & ¬
+            "cp " & bundledPath & " " & helperTmp & " && " & ¬
+            "chown root:wheel " & helperTmp & " && " & ¬
+            "chmod 0755 " & helperTmp & " && " & ¬
+            "mv -f " & helperTmp & " " & helperDst & "; " & ¬
+            "mkdir -p " & sudoersDir & "; " & ¬
+            "tmp=$(mktemp /private/etc/sudoers.d/.nisse-fan-helper.XXXXXX); " & ¬
+            "printf '%s ALL=(root) NOPASSWD: %s auto, %s cool, %s max\\n' " & userName & " " & helperDst & " " & helperDst & " " & helperDst & " > \"$tmp\"; " & ¬
+            "chown root:wheel \"$tmp\" && chmod 0440 \"$tmp\"; " & ¬
+            "/usr/sbin/visudo -cf \"$tmp\" >/dev/null; " & ¬
+            "mv -f \"$tmp\" " & sudoersDst & "; " & ¬
+            "trap - EXIT; " & ¬
+            helperDst & " " & fanMode
+        do shell script cmd with administrator privileges
+    end run
+    """#
+
+    private struct SubprocessOutput: Sendable {
+        let status: Int32
+        let stderr: String
+    }
+
+    private enum SudoExecutionResult: Sendable {
+        case success
+        case passwordRequired
+        case failed(FanControlError)
+    }
+
+    private final class SubprocessState: @unchecked Sendable {
         private let lock = NSLock()
         private var process: Process?
         private var cancelled = false
@@ -77,8 +116,8 @@ public final class FanProvider: @unchecked Sendable {
         }
 
         func resumeOnce(
-            _ continuation: CheckedContinuation<Result<Void, FanControlError>, Never>,
-            with result: Result<Void, FanControlError>
+            _ continuation: CheckedContinuation<Result<SubprocessOutput, FanControlError>, Never>,
+            with result: Result<SubprocessOutput, FanControlError>
         ) {
             lock.lock()
             guard !resumed else {
@@ -199,13 +238,28 @@ public final class FanProvider: @unchecked Sendable {
         return nil
     }
 
-    /// Applies the requested fan mode asynchronously using `osascript` privilege escalation.
+    /// Applies the requested fan mode asynchronously.
+    /// Uses the passwordless `sudo -n` fast path when the root-installed helper matches the bundled binary,
+    /// falling back to a single administrator prompt that installs the helper, sudoers rule, and applies the mode.
     public func setMode(_ mode: FanMode) async -> Result<Void, FanControlError> {
-        guard let helperPath = locateHelperPath() else {
+        guard let bundledPath = locateHelperPath() else {
             return .failure(.helperNotFound)
         }
 
-        let result = await runOSAScript(helperPath: helperPath, mode: mode)
+        let result: Result<Void, FanControlError>
+        if isInstalledHelperReady(matchingBundledAt: bundledPath) {
+            switch await runViaSudo(mode: mode) {
+            case .success:
+                result = .success(())
+            case .passwordRequired:
+                result = await installHelperAndRun(bundledPath: bundledPath, mode: mode)
+            case .failed(let error):
+                result = .failure(error)
+            }
+        } else {
+            result = await installHelperAndRun(bundledPath: bundledPath, mode: mode)
+        }
+
         if !Task.isCancelled, case .success = result {
             lock.withLock {
                 requestedManualMode = (mode == .auto) ? nil : mode
@@ -214,18 +268,184 @@ public final class FanProvider: @unchecked Sendable {
         return result
     }
 
-    static func appleScriptArguments(helperPath: String, mode: FanMode) -> [String] {
+    /// Checks whether the installed root helper exists, has safe ownership/permissions,
+    /// and matches the bundled helper's SHA-256 digest.
+    func isInstalledHelperReady(matchingBundledAt bundledPath: String) -> Bool {
+        let fm = FileManager.default
+        let path = Self.installedHelperPath
+
+        // `attributesOfItem` uses lstat and does not follow symlinks.
+        guard let attributes = try? fm.attributesOfItem(atPath: path) else {
+            return false
+        }
+
+        guard (attributes[.type] as? FileAttributeType) == .typeRegular else {
+            return false
+        }
+
+        guard
+            (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == 0,
+            (attributes[.groupOwnerAccountID] as? NSNumber)?.uint32Value == 0
+        else {
+            return false
+        }
+
+        guard let permissions = (attributes[.posixPermissions] as? NSNumber)?.uint16Value else {
+            return false
+        }
+
+        // Reject group-writable or world-writable helper binaries.
+        guard (permissions & 0o022) == 0 else {
+            return false
+        }
+
+        guard fm.isExecutableFile(atPath: path) else {
+            return false
+        }
+
+        return Self.filesHaveMatchingSHA256(path, bundledPath)
+    }
+
+    /// Validates that a macOS short username strictly matches `^[A-Za-z0-9._-]+$`.
+    static func isValidUsername(_ username: String) -> Bool {
+        guard !username.isEmpty else { return false }
+        return username.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || (v >= 0x30 && v <= 0x39) // 0-9
+                || v == 0x2E // .
+                || v == 0x5F // _
+                || v == 0x2D // -
+        }
+    }
+
+    /// Builds the narrow sudoers rule allowing only the three literal fan helper commands.
+    static func sudoersRule(forUsername username: String) -> String? {
+        guard isValidUsername(username) else { return nil }
+        let allowedModes: [FanMode] = [.auto, .cool, .max]
+        let commandList = allowedModes
+            .map { "\(installedHelperPath) \($0.rawValue)" }
+            .joined(separator: ", ")
+        return "\(username) ALL=(root) NOPASSWD: \(commandList)"
+    }
+
+    /// Computes and compares SHA-256 digests of two files.
+    static func filesHaveMatchingSHA256(_ firstPath: String, _ secondPath: String) -> Bool {
+        guard
+            let firstDigest = sha256Digest(ofFileAt: firstPath),
+            let secondDigest = sha256Digest(ofFileAt: secondPath)
+        else {
+            return false
+        }
+        return firstDigest == secondDigest
+    }
+
+    private static func sha256Digest(ofFileAt path: String) -> SHA256.Digest? {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            return nil
+        }
+        defer {
+            try? handle.close()
+        }
+
+        var hasher = SHA256()
+        do {
+            while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return nil
+        }
+        return hasher.finalize()
+    }
+
+    /// Classifies whether a non-zero `sudo -n` exit indicates missing sudoers authorization
+    /// rather than an SMC runtime error from the helper binary itself.
+    static func isSudoPasswordRequiredError(exitStatus: Int32, stderr: String) -> Bool {
+        guard exitStatus != 0 else { return false }
+        let normalized = stderr.lowercased()
+        let authIndicators = [
+            "password is required",
+            "a password is required",
+            "not in the sudoers",
+            "is not allowed to execute",
+            "a terminal is required to read the password"
+        ]
+        return authIndicators.contains { normalized.contains($0) }
+    }
+
+    static func installAppleScriptArguments(
+        bundledPath: String,
+        username: String,
+        mode: FanMode
+    ) -> [String] {
         [
             "-e",
-            appleScriptSource,
+            installAppleScriptSource,
             "--",
-            helperPath,
+            bundledPath,
+            username,
             mode.rawValue
         ]
     }
 
-    private func runOSAScript(helperPath: String, mode: FanMode) async -> Result<Void, FanControlError> {
-        let state = OSAScriptProcessState()
+    private func runViaSudo(mode: FanMode) async -> SudoExecutionResult {
+        let outcome = await runSubprocess(
+            executablePath: "/usr/bin/sudo",
+            arguments: ["-n", Self.installedHelperPath, mode.rawValue]
+        )
+
+        switch outcome {
+        case .failure(let error):
+            return .failed(error)
+        case .success(let output):
+            if output.status == 0 {
+                return .success
+            }
+            if Self.isSudoPasswordRequiredError(exitStatus: output.status, stderr: output.stderr) {
+                return .passwordRequired
+            }
+            return .failed(.helperFailed(Self.conciseErrorMessage(from: output.stderr)))
+        }
+    }
+
+    /// Installs the helper and validated sudoers rule via a single administrator prompt,
+    /// then immediately executes the helper with the requested fan mode.
+    private func installHelperAndRun(bundledPath: String, mode: FanMode) async -> Result<Void, FanControlError> {
+        let username = NSUserName()
+        guard Self.sudoersRule(forUsername: username) != nil else {
+            return .failure(.helperFailed("Invalid macOS username for fan helper setup."))
+        }
+
+        let outcome = await runSubprocess(
+            executablePath: "/usr/bin/osascript",
+            arguments: Self.installAppleScriptArguments(
+                bundledPath: bundledPath,
+                username: username,
+                mode: mode
+            )
+        )
+
+        switch outcome {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let output):
+            if output.status == 0 {
+                return .success(())
+            }
+            if output.stderr.contains("-128") || output.stderr.localizedCaseInsensitiveContains("User canceled") {
+                return .failure(.userCanceled)
+            }
+            return .failure(.helperFailed(Self.conciseErrorMessage(from: output.stderr)))
+        }
+    }
+
+    private func runSubprocess(
+        executablePath: String,
+        arguments: [String]
+    ) async -> Result<SubprocessOutput, FanControlError> {
+        let state = SubprocessState()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -235,8 +455,8 @@ public final class FanProvider: @unchecked Sendable {
                 }
 
                 let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                process.arguments = Self.appleScriptArguments(helperPath: helperPath, mode: mode)
+                process.executableURL = URL(fileURLWithPath: executablePath)
+                process.arguments = arguments
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()
@@ -289,21 +509,13 @@ public final class FanProvider: @unchecked Sendable {
                         return
                     }
 
-                    if snapshot.status == 0 {
-                        state.resumeOnce(continuation, with: .success(()))
-                        return
-                    }
-
                     let stderrText = String(decoding: snapshot.stderrData, as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
 
-                    if stderrText.contains("-128") || stderrText.localizedCaseInsensitiveContains("User canceled") {
-                        state.resumeOnce(continuation, with: .failure(.userCanceled))
-                        return
-                    }
-
-                    let conciseError = Self.conciseErrorMessage(from: stderrText)
-                    state.resumeOnce(continuation, with: .failure(.helperFailed(conciseError)))
+                    state.resumeOnce(
+                        continuation,
+                        with: .success(SubprocessOutput(status: snapshot.status, stderr: stderrText))
+                    )
                 }
             }
         } onCancel: {
