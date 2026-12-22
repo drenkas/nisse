@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.svg" width="84" height="84" alt="Nisse icon">
+  <img src="assets/icon.png" width="128" alt="Nisse icon">
   <h1>Nisse</h1>
   <p><strong>Native, ultra-lightweight macOS menu bar system monitor for Apple Silicon.</strong></p>
   <p>Built with Swift 6, AppKit, SwiftUI, and direct IOKit / AppleSMC telemetry.</p>

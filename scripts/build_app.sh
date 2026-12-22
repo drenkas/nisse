@@ -35,38 +35,51 @@ cp "$HELPER_BIN" "$HELPERS_DIR/nisse-fan-helper"
 chmod +x "$HELPERS_DIR/nisse-fan-helper"
 
 ICON_PLIST_ENTRY=""
-if [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
-    cp "$ROOT_DIR/assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
-    ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
-    <string>AppIcon</string>"
-elif [[ -f "$ROOT_DIR/assets/icon.svg" ]]; then
-    # Attempt to convert SVG to AppIcon.icns using available macOS tools.
-    TMP_ICON_DIR="$(mktemp -d)"
-    trap 'rm -rf "$TMP_ICON_DIR"' EXIT
-    BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
+TMP_ICON_DIR=""
+cleanup() {
+    if [[ -n "$TMP_ICON_DIR" && -d "$TMP_ICON_DIR" ]]; then
+        rm -rf "$TMP_ICON_DIR"
+    fi
+}
+trap cleanup EXIT
 
-    if command -v rsvg-convert >/dev/null 2>&1; then
-        rsvg-convert -w 1024 -h 1024 "$ROOT_DIR/assets/icon.svg" -o "$BASE_PNG" || true
-    elif command -v qlmanage >/dev/null 2>&1; then
-        qlmanage -t -s 1024 -o "$TMP_ICON_DIR" "$ROOT_DIR/assets/icon.svg" >/dev/null 2>&1 || true
-        if [[ -f "$TMP_ICON_DIR/icon.svg.png" ]]; then
-            mv "$TMP_ICON_DIR/icon.svg.png" "$BASE_PNG"
+if [[ -f "$ROOT_DIR/assets/icon.png" || -f "$ROOT_DIR/assets/icon.svg" ]]; then
+    TMP_ICON_DIR="$(mktemp -d)"
+    BASE_PNG=""
+
+    if [[ -f "$ROOT_DIR/assets/icon.png" ]]; then
+        # Prefer PNG icon asset when present.
+        BASE_PNG="$ROOT_DIR/assets/icon.png"
+    elif [[ -f "$ROOT_DIR/assets/icon.svg" ]]; then
+        # Fall back to rendering SVG icon asset to PNG using available macOS tools.
+        BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
+        if command -v rsvg-convert >/dev/null 2>&1; then
+            rsvg-convert -w 1024 -h 1024 "$ROOT_DIR/assets/icon.svg" -o "$BASE_PNG" || true
+        elif command -v qlmanage >/dev/null 2>&1; then
+            qlmanage -t -s 1024 -o "$TMP_ICON_DIR" "$ROOT_DIR/assets/icon.svg" >/dev/null 2>&1 || true
+            if [[ -f "$TMP_ICON_DIR/icon.svg.png" ]]; then
+                mv "$TMP_ICON_DIR/icon.svg.png" "$BASE_PNG"
+            fi
         fi
     fi
 
-    if [[ -f "$BASE_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+    if [[ -n "$BASE_PNG" && -f "$BASE_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+        # Generate all standard macOS iconset PNGs and compile AppIcon.icns.
         ICONSET_DIR="$TMP_ICON_DIR/AppIcon.iconset"
         mkdir -p "$ICONSET_DIR"
         for SIZE in 16 32 128 256 512; do
             DOUBLE_SIZE=$((SIZE * 2))
-            sips -z "$SIZE" "$SIZE" "$BASE_PNG" --out "$ICONSET_DIR/icon_${SIZE}x${SIZE}.png" >/dev/null 2>&1 || true
-            sips -z "$DOUBLE_SIZE" "$DOUBLE_SIZE" "$BASE_PNG" --out "$ICONSET_DIR/icon_${SIZE}x${SIZE}@2x.png" >/dev/null 2>&1 || true
+            sips -z "$SIZE" "$SIZE" "$BASE_PNG" --out "$ICONSET_DIR/icon_${SIZE}x${SIZE}.png" >/dev/null
+            sips -z "$DOUBLE_SIZE" "$DOUBLE_SIZE" "$BASE_PNG" --out "$ICONSET_DIR/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
         done
-        if iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns" >/dev/null 2>&1; then
-            ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
+        iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+        ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
     <string>AppIcon</string>"
-        fi
     fi
+elif [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
+    cp "$ROOT_DIR/assets/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+    ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>"
 fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
