@@ -89,7 +89,9 @@ public final class HIDTempReader: @unchecked Sendable {
                 continue
             }
             let event = eventUnmanaged.takeRetainedValue()
-            let temp = getFloatValueFn(Unmanaged.passUnretained(event).toOpaque(), Self.kIOHIDEventFieldTemperatureLevel)
+            let temp = withExtendedLifetime(event) {
+                getFloatValueFn(Unmanaged.passUnretained($0).toOpaque(), Self.kIOHIDEventFieldTemperatureLevel)
+            }
 
             guard temp.isFinite, temp >= 15.0, temp <= 125.0 else { continue }
 
