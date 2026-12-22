@@ -4,7 +4,13 @@ import SwiftUI
 
 /// Root view of the menu bar popover.
 struct PopoverView: View {
-    @ObservedObject var store: MetricsStore
+    @ObservedObject private var store: MetricsStore
+    @StateObject private var toasts: ToastModel
+
+    init(store: MetricsStore) {
+        self.store = store
+        _toasts = StateObject(wrappedValue: ToastModel(store: store))
+    }
 
     var body: some View {
         let snapshot = store.popover
@@ -39,7 +45,7 @@ struct PopoverView: View {
         .frame(width: Theme.popoverWidth)
         .overlay(alignment: .bottom) {
             // Overlaid rather than stacked, so showing it never resizes the popover.
-            ToastView(message: store.lastActionMessage) {
+            ToastView(toast: toasts.current) {
                 store.lastActionMessage = nil
             }
             .padding(Theme.canvasPadding)

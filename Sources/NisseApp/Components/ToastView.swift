@@ -1,22 +1,55 @@
 import AppKit
+import Combine
+import NisseCore
 import SwiftUI
+
+/// One shown message. The id differs even when the same text is posted twice.
+struct Toast: Equatable {
+    let id: Int
+    let message: String
+}
+
+/// Turns every message the store posts into a distinct toast, so repeating an
+/// action restarts the dismiss timer even though the text is unchanged.
+@MainActor
+final class ToastModel: ObservableObject {
+    @Published private(set) var current: Toast?
+    private var lastID = 0
+    private var subscription: AnyCancellable?
+
+    init(store: MetricsStore) {
+        // `@Published` emits on every assignment, including equal values.
+        subscription = store.$lastActionMessage.sink { [weak self] message in
+            self?.show(message)
+        }
+    }
+
+    private func show(_ message: String?) {
+        guard let message else {
+            if current != nil { current = nil }
+            return
+        }
+        lastID += 1
+        current = Toast(id: lastID, message: message)
+    }
+}
 
 /// Dismissible feedback for the last action; hides itself after a few seconds.
 struct ToastView: View {
-    let message: String?
+    let toast: Toast?
     let onDismiss: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
-            if let message {
-                toast(message)
+            if let toast {
+                bubble(toast.message)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
             }
         }
-        .animation(.easeOut(duration: 0.18), value: message)
-        .task(id: message) {
-            guard let message else { return }
+        .animation(.easeOut(duration: 0.18), value: toast?.message)
+        .task(id: toast?.id) {
+            guard let message = toast?.message else { return }
             AccessibilityNotification.Announcement(message).post()
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
@@ -24,7 +57,7 @@ struct ToastView: View {
         }
     }
 
-    private func toast(_ message: String) -> some View {
+    private func bubble(_ message: String) -> some View {
         HStack(spacing: 8) {
             Text(message)
                 .font(Theme.pillFont)

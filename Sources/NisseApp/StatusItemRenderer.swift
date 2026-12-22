@@ -27,9 +27,9 @@ enum StatusItemRenderer {
 
     static func image(for reading: StatusReading) -> NSImage {
         let columns = [
-            Column(label: "CPU", value: reading.cpu, widthTemplate: "88%"),
-            Column(label: "TEMP", value: reading.temperature, widthTemplate: "88°"),
-            Column(label: "RAM", value: reading.memory, widthTemplate: "88%")
+            Column(label: "CPU", value: reading.cpu, widthTemplate: "100%"),
+            Column(label: "TEMP", value: reading.temperature, widthTemplate: "100°"),
+            Column(label: "RAM", value: reading.memory, widthTemplate: "100%")
         ]
         let width = columns.map(\.width).reduce(0, +) + columnSpacing * CGFloat(columns.count - 1)
 
@@ -50,7 +50,7 @@ enum StatusItemRenderer {
         let value: String
         let width: CGFloat
 
-        /// `widthTemplate` reserves room for two digits so the item does not jitter.
+        /// `widthTemplate` reserves room for three digits so the item does not jitter.
         init(label: String, value: String, widthTemplate: String) {
             self.label = label
             self.value = value

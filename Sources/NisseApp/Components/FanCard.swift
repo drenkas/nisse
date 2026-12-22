@@ -34,10 +34,11 @@ struct FanCard: View {
 
             HStack(spacing: 5) {
                 ForEach(FanMode.allCases) { mode in
+                    let isActive = fan.isAvailable && fan.mode == mode
                     Button(mode.displayLabel) { onSelect(mode) }
-                        .buttonStyle(FanModeButtonStyle(isActive: fan.isAvailable && fan.mode == mode))
+                        .buttonStyle(FanModeButtonStyle(isActive: isActive))
                         .accessibilityLabel("\(mode.displayLabel) fan mode")
-                        .accessibilityAddTraits(fan.mode == mode ? .isSelected : [])
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
                 }
             }
             .disabled(!fan.isAvailable || fan.isApplyingMode)

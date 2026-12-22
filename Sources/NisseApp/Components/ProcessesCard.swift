@@ -126,8 +126,13 @@ private struct ProcessRow: View {
                 // Verbatim avoids locale grouping separators in the PID.
                 Button { onCopyPID(process.pid) } label: { Text(verbatim: "Copy PID (\(process.pid))") }
                 Divider()
-                Button("Terminate") { onTerminate(process.pid, false) }
-                Button("Force Kill", role: .destructive) { onTerminate(process.pid, true) }
+                Section {
+                    Button("Terminate") { onTerminate(process.pid, false) }
+                    Button("Force Kill", role: .destructive) { onTerminate(process.pid, true) }
+                } header: {
+                    if let protectionReason { Text(protectionReason) }
+                }
+                .disabled(protectionReason != nil)
             } label: {
                 IconLabel(systemName: "ellipsis")
             }
@@ -138,6 +143,15 @@ private struct ProcessRow: View {
             .accessibilityLabel("Actions for \(process.name)")
         }
         .frame(height: ProcessesCard.rowHeight)
+    }
+
+    /// Why this process must not be signalled from here, or `nil` when it can be.
+    private var protectionReason: String? {
+        let isSelf = process.pid == ProcessInfo.processInfo.processIdentifier
+        if isSelf { return "Nisse can’t end itself here" }
+        // The system rejects signals to processes owned by other users.
+        if !process.isOwnUser { return "Owned by another user" }
+        return nil
     }
 
     private var cpuColor: Color {
