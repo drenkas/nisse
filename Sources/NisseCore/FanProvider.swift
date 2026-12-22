@@ -30,18 +30,18 @@ public final class FanProvider: @unchecked Sendable {
         set userName to quoted form of (item 2 of argv)
         set fanMode to quoted form of (item 3 of argv)
         set helperDir to "/Library/PrivilegedHelperTools"
-        set helperTmp to "/Library/PrivilegedHelperTools/.com.nisse.fan-helper.tmp"
         set helperDst to "/Library/PrivilegedHelperTools/com.nisse.fan-helper"
         set sudoersDir to "/private/etc/sudoers.d"
         set sudoersDst to "/private/etc/sudoers.d/nisse-fan-helper"
         set cmd to "set -e; " & ¬
-            "tmp=\"\"; " & ¬
-            "trap 'rm -f " & helperTmp & " ${tmp:+\"$tmp\"}' EXIT; " & ¬
+            "helperTmp=\"\"; tmp=\"\"; " & ¬
+            "trap 'rm -f ${helperTmp:+\"$helperTmp\"} ${tmp:+\"$tmp\"}' EXIT; " & ¬
             "mkdir -p " & helperDir & " && chmod 1755 " & helperDir & "; " & ¬
-            "cp " & bundledPath & " " & helperTmp & " && " & ¬
-            "chown root:wheel " & helperTmp & " && " & ¬
-            "chmod 0755 " & helperTmp & " && " & ¬
-            "mv -f " & helperTmp & " " & helperDst & "; " & ¬
+            "helperTmp=$(mktemp /Library/PrivilegedHelperTools/.com.nisse.fan-helper.XXXXXX); " & ¬
+            "cp " & bundledPath & " \"$helperTmp\" && " & ¬
+            "chown root:wheel \"$helperTmp\" && " & ¬
+            "chmod 0755 \"$helperTmp\" && " & ¬
+            "mv -f \"$helperTmp\" " & helperDst & "; " & ¬
             "mkdir -p " & sudoersDir & "; " & ¬
             "tmp=$(mktemp /private/etc/sudoers.d/.nisse-fan-helper.XXXXXX); " & ¬
             "printf '%s ALL=(root) NOPASSWD: %s auto, %s cool, %s max\\n' " & userName & " " & helperDst & " " & helperDst & " " & helperDst & " > \"$tmp\"; " & ¬
@@ -73,7 +73,8 @@ public final class FanProvider: @unchecked Sendable {
         private var stderrData = Data()
         private var terminationStatus: Int32 = -1
 
-        func registerAndCheckCancelled(_ process: Process) -> Bool {
+        /// Registers a started process and returns `true` if cancellation was requested before or during startup.
+        func markStarted(_ process: Process) -> Bool {
             lock.lock()
             defer { lock.unlock() }
             self.process = process
@@ -306,9 +307,16 @@ public final class FanProvider: @unchecked Sendable {
         return Self.filesHaveMatchingSHA256(path, bundledPath)
     }
 
-    /// Validates that a macOS short username strictly matches `^[A-Za-z0-9._-]+$`.
+    /// Validates that a macOS short username strictly matches `^[A-Za-z0-9_][A-Za-z0-9._-]*$`
+    /// and is not the reserved sudoers keyword `ALL`.
     static func isValidUsername(_ username: String) -> Bool {
-        guard !username.isEmpty else { return false }
+        guard !username.isEmpty, username != "ALL" else { return false }
+        guard let first = username.unicodeScalars.first,
+              first != ".",
+              first != "-"
+        else {
+            return false
+        }
         return username.unicodeScalars.allSatisfy { scalar in
             let v = scalar.value
             return (v >= 0x41 && v <= 0x5A) // A-Z
@@ -463,16 +471,18 @@ public final class FanProvider: @unchecked Sendable {
                 process.standardOutput = stdoutPipe
                 process.standardError = stderrPipe
 
-                if state.registerAndCheckCancelled(process) {
-                    state.resumeOnce(continuation, with: .failure(.userCanceled))
-                    return
-                }
-
                 let group = DispatchGroup()
                 group.enter()
                 process.terminationHandler = { terminated in
                     state.setTerminationStatus(terminated.terminationStatus)
                     group.leave()
+                }
+
+                if Task.isCancelled || state.isCancelled {
+                    process.terminationHandler = nil
+                    group.leave()
+                    state.resumeOnce(continuation, with: .failure(.userCanceled))
+                    return
                 }
 
                 do {
@@ -484,20 +494,20 @@ public final class FanProvider: @unchecked Sendable {
                     return
                 }
 
-                if state.isCancelled && process.isRunning {
+                if state.markStarted(process) && process.isRunning {
                     process.terminate()
                 }
 
                 // Drain stdout and stderr concurrently to prevent pipe buffer deadlocks.
                 group.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    _ = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
                     group.leave()
                 }
 
                 group.enter()
                 DispatchQueue.global(qos: .utility).async {
-                    let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    let data = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
                     state.setStderrData(data)
                     group.leave()
                 }

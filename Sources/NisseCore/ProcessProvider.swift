@@ -95,8 +95,16 @@ public final class ProcessProvider: @unchecked Sendable {
     /// Samples running processes, groups helper processes under their outermost `.app` bundle,
     /// sorts by the specified criterion, and returns the top `limit` entries.
     public func sampleTopProcesses(sortedBy sortField: ProcessSortField, limit: Int = 6) -> [ProcessEntry] {
+        sampleTopProcessesWithDeltaInfo(sortedBy: sortField, limit: limit).entries
+    }
+
+    /// Samples running processes and reports whether a valid CPU delta baseline was available.
+    func sampleTopProcessesWithDeltaInfo(
+        sortedBy sortField: ProcessSortField,
+        limit: Int = 6
+    ) -> (entries: [ProcessEntry], hasCPUDelta: Bool) {
         let pids = listAllPIDs()
-        guard !pids.isEmpty else { return [] }
+        guard !pids.isEmpty else { return ([], false) }
 
         let pidCount = pids.count
         let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -108,6 +116,7 @@ public final class ProcessProvider: @unchecked Sendable {
 
         let rawElapsedNs: UInt64 = (prevTimeNs > 0 && nowNs > prevTimeNs) ? (nowNs - prevTimeNs) : 0
         let elapsedNs: UInt64 = rawElapsedNs <= Self.maxBaselineAgeNs ? rawElapsedNs : 0
+        let hasCPUDelta = elapsedNs > 0 && !prevMap.isEmpty
 
         var nextMap: [ProcessKey: UInt64] = [:]
         nextMap.reserveCapacity(pidCount)
@@ -180,7 +189,7 @@ public final class ProcessProvider: @unchecked Sendable {
         previousSampleTimeNs = nowNs
         lock.unlock()
 
-        return Self.aggregate(
+        let entries = Self.aggregate(
             rawSamples,
             currentUID: currentUID,
             sortedBy: sortField,
@@ -189,6 +198,7 @@ public final class ProcessProvider: @unchecked Sendable {
                 NSRunningApplication(processIdentifier: pid)?.localizedName
             }
         )
+        return (entries, hasCPUDelta)
     }
 
     /// Groups raw process samples by outermost `.app` bundle or process name, aggregates CPU and memory,
@@ -211,7 +221,7 @@ public final class ProcessProvider: @unchecked Sendable {
 
         for sample in samples {
             if let bundlePath = outermostAppBundlePath(from: sample.executablePath) {
-                let key = "app:\(bundlePath)"
+                let key = "app:\(sample.uid):\(bundlePath)"
                 if buckets[key] != nil {
                     buckets[key]?.members.append(sample)
                 } else {
@@ -222,7 +232,7 @@ public final class ProcessProvider: @unchecked Sendable {
                     )
                 }
             } else {
-                let key = "proc:\(sample.name)"
+                let key = "proc:\(sample.uid):\(sample.name)"
                 if buckets[key] != nil {
                     buckets[key]?.members.append(sample)
                 } else {

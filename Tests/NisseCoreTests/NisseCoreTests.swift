@@ -223,6 +223,95 @@ final class NisseCoreTests: XCTestCase {
         XCTAssertEqual(overflowAggregated.first?.memoryBytes, UInt64.max)
     }
 
+    func testProcessGroupingSeparatesByUID() {
+        let ownUID: uid_t = 501
+        let rootUID: uid_t = 0
+
+        let samples: [ProcessProvider.RawProcessSample] = [
+            // Same .app bundle running under root and under current user must remain separate groups.
+            .init(
+                pid: 1001,
+                uid: rootUID,
+                name: "SharedApp",
+                executablePath: "/Applications/SharedApp.app/Contents/MacOS/SharedApp",
+                memoryBytes: 500_000_000,
+                cpuPercent: 10.0
+            ),
+            .init(
+                pid: 1002,
+                uid: ownUID,
+                name: "SharedApp",
+                executablePath: "/Applications/SharedApp.app/Contents/MacOS/SharedApp",
+                memoryBytes: 300_000_000,
+                cpuPercent: 5.0
+            ),
+            // Same non-.app process name running under root and under current user must remain separate groups.
+            .init(
+                pid: 2001,
+                uid: rootUID,
+                name: "python3",
+                executablePath: "/usr/bin/python3",
+                memoryBytes: 200_000_000,
+                cpuPercent: 4.0
+            ),
+            .init(
+                pid: 2002,
+                uid: ownUID,
+                name: "python3",
+                executablePath: "/usr/bin/python3",
+                memoryBytes: 150_000_000,
+                cpuPercent: 2.0
+            )
+        ]
+
+        let grouped = ProcessProvider.aggregate(
+            samples,
+            currentUID: ownUID,
+            sortedBy: .memory,
+            limit: 6
+        )
+
+        XCTAssertEqual(grouped.count, 4)
+
+        XCTAssertEqual(grouped[0].pid, 1001)
+        XCTAssertEqual(grouped[0].name, "SharedApp")
+        XCTAssertEqual(grouped[0].memberPIDs, [1001])
+        XCTAssertFalse(grouped[0].isOwnUser)
+
+        XCTAssertEqual(grouped[1].pid, 1002)
+        XCTAssertEqual(grouped[1].name, "SharedApp")
+        XCTAssertEqual(grouped[1].memberPIDs, [1002])
+        XCTAssertTrue(grouped[1].isOwnUser)
+
+        XCTAssertEqual(grouped[2].pid, 2001)
+        XCTAssertEqual(grouped[2].name, "python3")
+        XCTAssertEqual(grouped[2].memberPIDs, [2001])
+        XCTAssertFalse(grouped[2].isOwnUser)
+
+        XCTAssertEqual(grouped[3].pid, 2002)
+        XCTAssertEqual(grouped[3].name, "python3")
+        XCTAssertEqual(grouped[3].memberPIDs, [2002])
+        XCTAssertTrue(grouped[3].isOwnUser)
+    }
+
+    func testProcessProviderDeltaInfoWarmupAndReset() {
+        let provider = ProcessProvider()
+
+        let first = provider.sampleTopProcessesWithDeltaInfo(sortedBy: .cpu, limit: 6)
+        XCTAssertFalse(first.entries.isEmpty)
+        XCTAssertFalse(first.hasCPUDelta, "Initial sample has no baseline and must report hasCPUDelta == false")
+
+        Thread.sleep(forTimeInterval: 0.05)
+
+        let second = provider.sampleTopProcessesWithDeltaInfo(sortedBy: .cpu, limit: 6)
+        XCTAssertFalse(second.entries.isEmpty)
+        XCTAssertTrue(second.hasCPUDelta, "Follow-up sample within 15s must report hasCPUDelta == true")
+
+        provider.resetBaseline()
+        let afterReset = provider.sampleTopProcessesWithDeltaInfo(sortedBy: .cpu, limit: 6)
+        XCTAssertFalse(afterReset.hasCPUDelta, "Sample after resetBaseline() must report hasCPUDelta == false")
+    }
+
     // MARK: - SMC Encoding & Decoding Tests
 
     func testSMCKeyDataStructSizeMatchesKernelABI() {
@@ -344,6 +433,8 @@ final class NisseCoreTests: XCTestCase {
         XCTAssertTrue(args[1].contains("quoted form of (item 2 of argv)"))
         XCTAssertTrue(args[1].contains("quoted form of (item 3 of argv)"))
         XCTAssertTrue(args[1].contains("/usr/sbin/visudo -cf"))
+        XCTAssertTrue(args[1].contains("mktemp /Library/PrivilegedHelperTools/.com.nisse.fan-helper.XXXXXX"))
+        XCTAssertFalse(args[1].contains(".com.nisse.fan-helper.tmp"))
         XCTAssertTrue(args[1].contains(FanProvider.installedHelperPath))
         XCTAssertTrue(args[1].contains(FanProvider.sudoersFilePath))
         XCTAssertEqual(args[2], "--")
@@ -356,8 +447,12 @@ final class NisseCoreTests: XCTestCase {
         XCTAssertTrue(FanProvider.isValidUsername("dmytrorenkas"))
         XCTAssertTrue(FanProvider.isValidUsername("john.doe_1"))
         XCTAssertTrue(FanProvider.isValidUsername("user-name.09_A"))
+        XCTAssertTrue(FanProvider.isValidUsername("_service"))
 
         XCTAssertFalse(FanProvider.isValidUsername(""))
+        XCTAssertFalse(FanProvider.isValidUsername("-foo"))
+        XCTAssertFalse(FanProvider.isValidUsername(".foo"))
+        XCTAssertFalse(FanProvider.isValidUsername("ALL"))
         XCTAssertFalse(FanProvider.isValidUsername("john doe"))
         XCTAssertFalse(FanProvider.isValidUsername("john\ndoe"))
         XCTAssertFalse(FanProvider.isValidUsername("john\n"))
@@ -732,6 +827,51 @@ final class NisseCoreTests: XCTestCase {
 
         store.setProcessesPaused(false)
         XCTAssertFalse(store.isProcessesPaused)
+        store.setPopoverVisible(false)
+    }
+
+    @MainActor
+    func testMetricsStoreWarmupDoesNotTriggerCooldown() async throws {
+        let store = MetricsStore(processRefreshInterval: 4.0)
+        store.setPopoverVisible(true)
+
+        // Wait for the immediate warm-up sample (hasCPUDelta == false).
+        for _ in 0..<25 {
+            if store.processSampleCountForTesting >= 1 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(store.processSampleCountForTesting, 1)
+
+        // Because the warm-up sample had hasCPUDelta == false, the 1.0s popover tick must
+        // sample processes immediately without waiting for the 4.0s cooldown.
+        for _ in 0..<30 {
+            if store.processSampleCountForTesting >= 2 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(
+            store.processSampleCountForTesting,
+            2,
+            "Warm-up sample (hasCPUDelta == false) must not trigger the 4s cooldown"
+        )
+
+        // After the second sample (hasCPUDelta == true), the 4.0s cooldown must be enforced.
+        let popoverSamplesBefore = store.popoverSampleCountForTesting
+        try await Task.sleep(nanoseconds: 1_350_000_000)
+        XCTAssertGreaterThan(
+            store.popoverSampleCountForTesting,
+            popoverSamplesBefore,
+            "Popover telemetry ticks must continue every 1.0s during process cooldown"
+        )
+        XCTAssertEqual(
+            store.processSampleCountForTesting,
+            2,
+            "Process sampling must respect the 4s cooldown after a valid CPU delta sample"
+        )
+
         store.setPopoverVisible(false)
     }
 }
