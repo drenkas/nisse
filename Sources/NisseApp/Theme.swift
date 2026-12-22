@@ -17,6 +17,7 @@ enum Theme {
 
     static let textPrimary = Color.white.opacity(0.95)
     static let textSecondary = Color.white.opacity(0.70)
+    static let textTertiary = Color.white.opacity(0.50)
 
     static let green = Color(red: 0.33, green: 0.78, blue: 0.58)
     static let mint = Color(red: 0.36, green: 0.82, blue: 0.62)

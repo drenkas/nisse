@@ -38,7 +38,8 @@ struct PopoverView: View {
                 sort: store.processSort,
                 onSort: { store.processSort = $0 },
                 onCopyPID: store.copyPID,
-                onTerminate: terminate
+                onTerminate: terminate,
+                onHoverChange: store.setProcessesPaused
             )
         }
         .padding(Theme.canvasPadding)
@@ -67,9 +68,9 @@ struct PopoverView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func terminate(pid: Int32, force: Bool) {
+    private func terminate(_ process: ProcessEntry, force: Bool) {
         store.lastActionMessage = nil
-        let result = store.terminateProcess(pid: pid, force: force)
+        let result = store.terminateProcess(process, force: force)
         // The store normally reports its own outcome; this covers silent failures.
         if case .failure(let error) = result, store.lastActionMessage == nil {
             store.lastActionMessage = error.localizedDescription

@@ -7,7 +7,9 @@ struct ProcessesCard: View {
     let sort: ProcessSortField
     let onSort: (ProcessSortField) -> Void
     let onCopyPID: (Int32) -> Void
-    let onTerminate: (_ pid: Int32, _ force: Bool) -> Void
+    let onTerminate: (_ process: ProcessEntry, _ force: Bool) -> Void
+    /// Reports whether the pointer is over the card, so the list can hold still under it.
+    let onHoverChange: (Bool) -> Void
 
     private static let rowCount = 5
     fileprivate static let rowHeight: CGFloat = 24
@@ -48,6 +50,9 @@ struct ProcessesCard: View {
         }
         .cardSurface()
         .fixedSize(horizontal: false, vertical: true)
+        .onHover { onHoverChange($0) }
+        // Closing the popover under the pointer may never deliver a hover exit.
+        .onDisappear { onHoverChange(false) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Top Processes")
     }
@@ -94,7 +99,7 @@ private struct SortButton: View {
 private struct ProcessRow: View {
     let process: ProcessEntry
     let onCopyPID: (Int32) -> Void
-    let onTerminate: (_ pid: Int32, _ force: Bool) -> Void
+    let onTerminate: (_ process: ProcessEntry, _ force: Bool) -> Void
 
     var body: some View {
         let memory = Format.bytes(process.memoryBytes, base: .binary).text
@@ -107,6 +112,15 @@ private struct ProcessRow: View {
                     .foregroundStyle(Theme.textPrimary.opacity(0.9))
                     .truncationMode(.middle)
                     .help(process.name)
+                if isGroup {
+                    Text(verbatim: "×\(process.processCount)")
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(Theme.textTertiary)
+                        // The name truncates first; the count always stays whole.
+                        .fixedSize()
+                        .padding(.leading, 5)
+                        .help("\(process.processCount) processes combined")
+                }
                 Spacer(minLength: 8)
                 Text(memory)
                     .foregroundStyle(Theme.textSecondary)
@@ -120,15 +134,17 @@ private struct ProcessRow: View {
             .lineLimit(1)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(process.name)
-            .accessibilityValue("Memory \(memory), CPU \(cpu)%")
+            .accessibilityValue("\(isGroup ? "\(process.processCount) processes, " : "")Memory \(memory), CPU \(cpu)%")
 
             Menu {
                 // Verbatim avoids locale grouping separators in the PID.
                 Button { onCopyPID(process.pid) } label: { Text(verbatim: "Copy PID (\(process.pid))") }
                 Divider()
                 Section {
-                    Button("Terminate") { onTerminate(process.pid, false) }
-                    Button("Force Kill", role: .destructive) { onTerminate(process.pid, true) }
+                    Button("Terminate") { onTerminate(process, false) }
+                    Button(role: .destructive) { onTerminate(process, true) } label: {
+                        Text(verbatim: isGroup ? "Force Kill (\(process.processCount))" : "Force Kill")
+                    }
                 } header: {
                     if let protectionReason { Text(protectionReason) }
                 }
@@ -145,9 +161,13 @@ private struct ProcessRow: View {
         .frame(height: ProcessesCard.rowHeight)
     }
 
+    /// Whether the row sums several processes of one app.
+    private var isGroup: Bool { process.processCount > 1 }
+
     /// Why this process must not be signalled from here, or `nil` when it can be.
     private var protectionReason: String? {
-        let isSelf = process.pid == ProcessInfo.processInfo.processIdentifier
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let isSelf = process.pid == myPID || process.memberPIDs.contains(myPID)
         if isSelf { return "Nisse can’t end itself here" }
         // The system rejects signals to processes owned by other users.
         if !process.isOwnUser { return "Owned by another user" }
